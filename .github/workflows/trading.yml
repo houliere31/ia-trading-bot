@@ -2,7 +2,10 @@ name: Robot Trading Multi-Actifs 22h05
 
 on:
   schedule:
+    # Exécution principale chaque jour à 21h05 UTC (22h05 heure d'hiver à Paris)
     - cron: '5 21 * * *'
+    # Surveillance Stop-Loss d'urgence toutes les 2 heures
+    - cron: '0 */2 * * *'
   workflow_dispatch:
 
 jobs:
@@ -12,20 +15,27 @@ jobs:
       - name: Recuperer les fichiers
         uses: actions/checkout@v4
 
-      - name: Installer Python
+      - name: Installer Python avec cache
         uses: actions/setup-python@v5
         with:
           python-version: '3.11'
+          cache: 'pip'
 
       - name: Installer les librairies
         run: |
           pip install --upgrade pip
           pip install -r requirements.txt
 
-      - name: Lancer le robot
+      - name: Lancer le robot ou la surveillance
         env:
           ALPACA_API_KEY: ${{ secrets.ALPACA_API_KEY }}
           ALPACA_SECRET_KEY: ${{ secrets.ALPACA_SECRET_KEY }}
           TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-        run: python bot_live_multi.py
+          GITHUB_EVENT_SCHEDULE: ${{ github.event.schedule }}
+        run: |
+          if [ "$GITHUB_EVENT_SCHEDULE" = "0 */2 * * *" ]; then
+            python stop_loss_guard.py
+          else
+            python bot_live_multi.py
+          fi
