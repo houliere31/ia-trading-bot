@@ -4,9 +4,12 @@ on:
   schedule:
     # Exécution principale chaque jour à 21h05 UTC (22h05 heure d'hiver à Paris)
     - cron: '5 21 * * *'
-    # Surveillance Stop-Loss d'urgence toutes les 2 heures
+    # Surveillance Trailing Stop-Loss toutes les 2 heures
     - cron: '0 */2 * * *'
   workflow_dispatch:
+
+permissions:
+  contents: write
 
 jobs:
   run-bot:
@@ -39,3 +42,11 @@ jobs:
           else
             python bot_live_multi.py
           fi
+
+      - name: Sauvegarder le journal et les sommets Trailing Stop
+        run: |
+          git config --local user.email "github-actions[bot]@users.noreply.github.com"
+          git config --local user.name "github-actions[bot]"
+          git add trades_log.csv trailing_highs.json 2>/dev/null || true
+          git diff --staged --quiet || git commit -m "Auto-update journal et trailing highs"
+          git push
