@@ -1,4 +1,7 @@
 import os
+import csv
+import json
+import time
 import datetime
 import urllib.request
 import urllib.parse
@@ -10,8 +13,10 @@ from dotenv import load_dotenv
 from stable_baselines3 import PPO
 from stable_baselines3.common.vec_env import DummyVecEnv, VecNormalize
 from alpaca.trading.client import TradingClient
-from alpaca.trading.requests import MarketOrderRequest
-from alpaca.trading.enums import OrderSide, TimeInForce
+from alpaca.trading.requests import MarketOrderRequest, LimitOrderRequest
+from alpaca.trading.enums import OrderSide, TimeInForce, OrderStatus
+from alpaca.data.historical import CryptoHistoricalDataClient
+from alpaca.data.requests import CryptoLatestQuoteRequest
 
 from env_trading import UltraTradingEnv, FEATURE_COLS
 from train_multi import TemporalCNN
@@ -22,7 +27,9 @@ secret_key = os.getenv("ALPACA_SECRET_KEY")
 tg_token = os.getenv("TELEGRAM_TOKEN")
 tg_chat_id = os.getenv("TELEGRAM_CHAT_ID")
 
-INITIAL_CAPITAL = 100000.0  # Capital de départ Paper Trading
+INITIAL_CAPITAL = 100000.0
+HIGHS_FILE = "trailing_highs.json"
+LOG_FILE = "trades_log.csv"
 
 def send_telegram(message):
     if not tg_token or not tg_chat_id:
@@ -40,8 +47,98 @@ def send_telegram(message):
     except Exception as e:
         print(f"Erreur envoi Telegram : {e}")
 
+def load_highs():
+    if os.path.exists(HIGHS_FILE):
+        try:
+            with open(HIGHS_FILE, "r", encoding="utf-8") as f:
+                return json.load(f)
+        except Exception:
+            pass
+    return {}
+
+def save_highs(highs):
+    with open(HIGHS_FILE, "w", encoding="utf-8") as f:
+        json.dump(highs, f, indent=2)
+
+def append_trade_log(row_dict):
+    file_exists = os.path.exists(LOG_FILE)
+    fieldnames = [
+        "date", "equity", "total_pnl", "total_pct",
+        "BTC_signal", "BTC_pos", "BTC_action",
+        "ETH_signal", "ETH_pos", "ETH_action",
+        "SOL_signal", "SOL_pos", "SOL_action"
+    ]
+    with open(LOG_FILE, "a", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=fieldnames)
+        if not file_exists:
+            writer.writeheader()
+        writer.writerow(row_dict)
+
+def execute_smart_order(trading_client, data_client, symbol_order, side, usd_amount):
+    """Tente un ordre limite avantageux pendant 25s pour réduire le spread, puis passe au marché si non exécuté."""
+    try:
+        quote_req = CryptoLatestQuoteRequest(symbol_or_symbols=symbol_order)
+        quote = data_client.get_crypto_latest_quote(quote_req)[symbol_order]
+        bid = float(quote.bid_price)
+        ask = float(quote.ask_price)
+        mid = (bid + ask) / 2.0
+
+        # Achat légèrement sous l'ask, vente légèrement au-dessus du bid
+        if side == OrderSide.BUY:
+            limit_price = round(mid + (ask - mid) * 0.35, 2)
+        else:
+            limit_price = round(mid - (mid - bid) * 0.35, 2)
+
+        qty = round(usd_amount / limit_price, 6)
+        if qty <= 0 or limit_price <= 0:
+            raise ValueError("Prix ou quantité invalide pour ordre limite")
+
+        limit_req = LimitOrderRequest(
+            symbol=symbol_order,
+            qty=qty,
+            side=side,
+            limit_price=limit_price,
+            time_in_force=TimeInForce.GTC
+        )
+        submitted = trading_client.submit_order(limit_req)
+        time.sleep(25)
+
+        order_state = trading_client.get_order_by_id(submitted.id)
+        if order_state.status == OrderStatus.FILLED:
+            return f"Limit exécuté @ {limit_price:,.2f}$"
+
+        # Annulation du reliquat et bascule au marché pour garantir l'exécution
+        filled_qty = float(order_state.filled_qty or 0.0)
+        trading_client.cancel_order_by_id(submitted.id)
+        time.sleep(2)
+
+        remaining_usd = round(usd_amount - (filled_qty * limit_price), 2)
+        if remaining_usd >= 10.0:
+            mkt_req = MarketOrderRequest(
+                symbol=symbol_order,
+                notional=remaining_usd,
+                side=side,
+                time_in_force=TimeInForce.GTC
+            )
+            trading_client.submit_order(mkt_req)
+            return "Limit partiel + repli Marché"
+        return "Limit partiel exécuté"
+
+    except Exception as e:
+        print(f"Repli ordre marché ({symbol_order}) : {e}")
+        mkt_req = MarketOrderRequest(
+            symbol=symbol_order,
+            notional=round(usd_amount, 2),
+            side=side,
+            time_in_force=TimeInForce.GTC
+        )
+        trading_client.submit_order(mkt_req)
+        return "Ordre Marché direct"
+
 def run_trading_bot():
     trading_client = TradingClient(api_key, secret_key, paper=True)
+    data_client = CryptoHistoricalDataClient(api_key, secret_key)
+    highs = load_highs()
 
     PORTFOLIO_WEIGHTS = {
         "BTC": {"yf": "BTC-USD", "alpaca_order": "BTC/USD", "alpaca_pos": "BTCUSD", "weight": 0.40},
@@ -59,18 +156,25 @@ def run_trading_bot():
     equity = float(account.equity)
     cash_total = float(account.cash)
 
-    # Calcul exact de la performance globale depuis le départ
     total_pnl = equity - INITIAL_CAPITAL
     total_pct = (total_pnl / INITIAL_CAPITAL) * 100
+    now_str = datetime.datetime.now().strftime('%d/%m/%Y %H:%M')
 
     rapport = [
         f"🤖 *Rapport Trading Multi-Actifs*",
-        f"📅 {datetime.datetime.now().strftime('%d/%m/%Y à %H:%M')}",
+        f"📅 {now_str}",
         f"💰 *Capital :* `{equity:,.2f} $`",
         f"📈 *Perf. totale :* `{total_pnl:+,.2f} $` ({total_pct:+.2f}%)",
         f"💵 *Cash dispo :* `{cash_total:,.2f} $`",
         ""
     ]
+
+    log_entry = {
+        "date": now_str,
+        "equity": round(equity, 2),
+        "total_pnl": round(total_pnl, 2),
+        "total_pct": round(total_pct, 2)
+    }
 
     for code, cfg in PORTFOLIO_WEIGHTS.items():
         df_raw = yf.download(cfg["yf"], start=start_date, end=end_date, interval="1d", progress=False)
@@ -107,13 +211,19 @@ def run_trading_bot():
         pos_qty = 0.0
         pos_val = 0.0
         unrealized_plpc = 0.0
+        current_price = float(recent_df['Close'].iloc[-1])
+
         try:
             pos = trading_client.get_open_position(cfg["alpaca_pos"])
             pos_qty = float(pos.qty)
             pos_val = float(pos.market_value)
+            current_price = float(pos.current_price)
             unrealized_plpc = float(pos.unrealized_plpc) * 100
+            # Mise à jour du plus haut pour le Trailing Stop
+            prev_high = highs.get(cfg["alpaca_pos"], float(pos.avg_entry_price))
+            highs[cfg["alpaca_pos"]] = max(prev_high, current_price)
         except Exception:
-            pass
+            highs.pop(cfg["alpaca_pos"], None)
 
         pocket_budget = equity * cfg["weight"]
         local_exposure = min(pos_val / (pocket_budget + 1e-8), 1.0)
@@ -142,32 +252,29 @@ def run_trading_bot():
                 cash_avail = float(trading_client.get_account().cash)
                 buy_usd = round(min(diff_usd, cash_avail * 0.98), 2)
                 if buy_usd >= 10.0:
-                    order = MarketOrderRequest(
-                        symbol=cfg["alpaca_order"],
-                        notional=buy_usd,
-                        side=OrderSide.BUY,
-                        time_in_force=TimeInForce.GTC
-                    )
-                    trading_client.submit_order(order)
-                    action_txt = f"🟢 ACHAT +{buy_usd:,.2f} $"
+                    exec_info = execute_smart_order(trading_client, data_client, cfg["alpaca_order"], OrderSide.BUY, buy_usd)
+                    highs[cfg["alpaca_pos"]] = max(highs.get(cfg["alpaca_pos"], 0.0), current_price)
+                    action_txt = f"🟢 ACHAT +{buy_usd:,.2f} $ ({exec_info})"
             else:
                 if target_ratio == 0.0 and pos_qty > 0:
                     trading_client.close_position(cfg["alpaca_pos"])
+                    highs.pop(cfg["alpaca_pos"], None)
                     action_txt = "🔴 VENTE TOTALE (100% Cash)"
                 else:
                     sell_usd = round(abs(diff_usd), 2)
                     if sell_usd >= 10.0:
-                        order = MarketOrderRequest(
-                            symbol=cfg["alpaca_order"],
-                            notional=sell_usd,
-                            side=OrderSide.SELL,
-                            time_in_force=TimeInForce.GTC
-                        )
-                        trading_client.submit_order(order)
-                        action_txt = f"🟠 VENTE -{sell_usd:,.2f} $"
+                        exec_info = execute_smart_order(trading_client, data_client, cfg["alpaca_order"], OrderSide.SELL, sell_usd)
+                        action_txt = f"🟠 VENTE -{sell_usd:,.2f} $ ({exec_info})"
 
         pnl_str = f" ({unrealized_plpc:+.2f}%)" if pos_qty > 0 else ""
         rapport.append(f"*{code}* | Cible : *{target_ratio*100:.0f}%* | Pos : `{pos_val:,.0f} $`{pnl_str}\n   ↳ {action_txt}")
+
+        log_entry[f"{code}_signal"] = f"{target_ratio*100:.0f}%"
+        log_entry[f"{code}_pos"] = round(pos_val, 2)
+        log_entry[f"{code}_action"] = action_txt
+
+    save_highs(highs)
+    append_trade_log(log_entry)
 
     message_final = "\n".join(rapport)
     print(message_final)
