@@ -4,4 +4,5 @@ numpy
 pandas
 stable-baselines3
 alpaca-py
+python-dotenv
 torch --index-url https://download.pytorch.org/whl/cpu
