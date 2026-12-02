@@ -1,5 +1,7 @@
 import os
 import datetime
+import urllib.request
+import urllib.parse
 import yfinance as yf
 import ta
 import numpy as np
@@ -17,16 +19,33 @@ from train_multi import TemporalCNN
 load_dotenv()
 api_key = os.getenv("ALPACA_API_KEY")
 secret_key = os.getenv("ALPACA_SECRET_KEY")
+tg_token = os.getenv("TELEGRAM_TOKEN")
+tg_chat_id = os.getenv("TELEGRAM_CHAT_ID")
+
+def send_telegram(message):
+    if not tg_token or not tg_chat_id:
+        print("Secrets Telegram manquants, notification ignorée.")
+        return
+    url = f"https://api.telegram.org/bot{tg_token}/sendMessage"
+    data = urllib.parse.urlencode({
+        "chat_id": tg_chat_id,
+        "text": message,
+        "parse_mode": "Markdown"
+    }).encode("utf-8")
+    try:
+        urllib.request.urlopen(urllib.request.Request(url, data=data), timeout=10)
+        print("Notification Telegram envoyée avec succès !")
+    except Exception as e:
+        print(f"Erreur envoi Telegram : {e}")
+
 trading_client = TradingClient(api_key, secret_key, paper=True)
 
-# Allocation maximale par actif (Total = 98% pour garder 2% de marge frais/spread)
 PORTFOLIO_WEIGHTS = {
     "BTC": {"yf": "BTC-USD", "alpaca_order": "BTC/USD", "alpaca_pos": "BTCUSD", "weight": 0.40},
     "ETH": {"yf": "ETH-USD", "alpaca_order": "ETH/USD", "alpaca_pos": "ETHUSD", "weight": 0.35},
     "SOL": {"yf": "SOL-USD", "alpaca_order": "SOL/USD", "alpaca_pos": "SOLUSD", "weight": 0.23}
 }
 
-print("Téléchargement des données macroéconomiques en direct...")
 end_date = datetime.date.today() + datetime.timedelta(days=1)
 start_date = end_date - datetime.timedelta(days=320)
 
@@ -35,10 +54,16 @@ raw_macro = raw_macro.ffill()
 
 account = trading_client.get_account()
 equity = float(account.equity)
+last_equity = float(account.last_equity)
+daily_pnl = equity - last_equity
+daily_pct = (daily_pnl / last_equity * 100) if last_equity > 0 else 0.0
 
-print("\n=======================================================")
-print(f"GESTIONNAIRE MULTI-ACTIFS ALPACA | Capital total : {equity:,.2f} $")
-print("=======================================================")
+rapport = [
+    f"🤖 *Rapport Trading Multi-Actifs*",
+    f"📅 {datetime.datetime.now().strftime('%d/%m/%Y à %H:%M')}",
+    f"💰 *Capital :* `{equity:,.2f} $` ({daily_pnl:+,.2f} $ / {daily_pct:+.2f}%)",
+    ""
+]
 
 for code, cfg in PORTFOLIO_WEIGHTS.items():
     df_raw = yf.download(cfg["yf"], start=start_date, end=end_date, interval="1d", progress=False)
@@ -72,7 +97,6 @@ for code, cfg in PORTFOLIO_WEIGHTS.items():
     df = df.replace([np.inf, -np.inf], np.nan).dropna()
     recent_df = df.iloc[-35:].reset_index()
 
-    # Position actuelle sur Alpaca pour cet actif
     pos_qty = 0.0
     pos_val = 0.0
     try:
@@ -85,7 +109,6 @@ for code, cfg in PORTFOLIO_WEIGHTS.items():
     pocket_budget = equity * cfg["weight"]
     local_exposure = min(pos_val / (pocket_budget + 1e-8), 1.0)
 
-    # Prédiction du cerveau dédié
     raw_env = DummyVecEnv([lambda: UltraTradingEnv(recent_df, window_size=30)])
     env_live = VecNormalize.load(f"vec_normalize_{code}.pkl", raw_env)
     env_live.training = False
@@ -104,36 +127,38 @@ for code, cfg in PORTFOLIO_WEIGHTS.items():
     target_val = pocket_budget * target_ratio
     diff_usd = target_val - pos_val
 
-    print(f"\n[{code}] Budget max : {pocket_budget:,.2f} $ | Actuel : {pos_val:,.2f} $ | Signal : {target_ratio*100:.0f}%")
-
-    if abs(diff_usd) < pocket_budget * 0.08:
-        print(f" -> Aucun ordre (écart faible).")
-    elif diff_usd > 0:
-        cash_avail = float(trading_client.get_account().cash)
-        buy_usd = round(min(diff_usd, cash_avail * 0.98), 2)
-        if buy_usd >= 10.0:
-            order = MarketOrderRequest(
-                symbol=cfg["alpaca_order"],
-                notional=buy_usd,
-                side=OrderSide.BUY,
-                time_in_force=TimeInForce.GTC
-            )
-            trading_client.submit_order(order)
-            print(f" -> ORDRE ENVOYÉ : ACHAT de {buy_usd:,.2f} $ de {cfg['alpaca_order']} !")
-    else:
-        if target_ratio == 0.0 and pos_qty > 0:
-            trading_client.close_position(cfg["alpaca_pos"])
-            print(f" -> ORDRE ENVOYÉ : VENTE TOTALE de {cfg['alpaca_pos']} (passage Cash) !")
-        else:
-            sell_usd = round(abs(diff_usd), 2)
-            if sell_usd >= 10.0:
+    action_txt = "Aucun changement (maintien)"
+    if abs(diff_usd) >= pocket_budget * 0.08:
+        if diff_usd > 0:
+            cash_avail = float(trading_client.get_account().cash)
+            buy_usd = round(min(diff_usd, cash_avail * 0.98), 2)
+            if buy_usd >= 10.0:
                 order = MarketOrderRequest(
                     symbol=cfg["alpaca_order"],
-                    notional=sell_usd,
-                    side=OrderSide.SELL,
+                    notional=buy_usd,
+                    side=OrderSide.BUY,
                     time_in_force=TimeInForce.GTC
                 )
                 trading_client.submit_order(order)
-                print(f" -> ORDRE ENVOYÉ : VENTE de {sell_usd:,.2f} $ de {cfg['alpaca_order']} !")
+                action_txt = f"🟢 ACHAT +{buy_usd:,.2f} $"
+        else:
+            if target_ratio == 0.0 and pos_qty > 0:
+                trading_client.close_position(cfg["alpaca_pos"])
+                action_txt = "🔴 VENTE TOTALE (100% Cash)"
+            else:
+                sell_usd = round(abs(diff_usd), 2)
+                if sell_usd >= 10.0:
+                    order = MarketOrderRequest(
+                        symbol=cfg["alpaca_order"],
+                        notional=sell_usd,
+                        side=OrderSide.SELL,
+                        time_in_force=TimeInForce.GTC
+                    )
+                    trading_client.submit_order(order)
+                    action_txt = f"🟠 VENTE -{sell_usd:,.2f} $"
 
-print("\n=======================================================\n")
+    rapport.append(f"*{code}* | Signal : *{target_ratio*100:.0f}%* | Pos : `{pos_val:,.0f} $`\n   ↳ {action_txt}")
+
+message_final = "\n".join(rapport)
+print(message_final)
+send_telegram(message_final)
