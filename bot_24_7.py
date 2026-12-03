@@ -34,12 +34,11 @@ HIGHS_FILE = "trailing_highs.json"
 LOG_FILE = "trades_log_intraday.csv"
 
 PORTFOLIO_WEIGHTS = {
-    "BTC":  {"order": "BTC/USD",  "pos": "BTCUSD",  "weight": 0.28},
-    "ETH":  {"order": "ETH/USD",  "pos": "ETHUSD",  "weight": 0.22},
+    "BTC":  {"order": "BTC/USD",  "pos": "BTCUSD",  "weight": 0.32},
+    "ETH":  {"order": "ETH/USD",  "pos": "ETHUSD",  "weight": 0.26},
     "SOL":  {"order": "SOL/USD",  "pos": "SOLUSD",  "weight": 0.14},
     "AVAX": {"order": "AVAX/USD", "pos": "AVAXUSD", "weight": 0.10},
     "LINK": {"order": "LINK/USD", "pos": "LINKUSD", "weight": 0.10},
-    "XRP":  {"order": "XRP/USD",  "pos": "XRPUSD",  "weight": 0.08},
     "DOGE": {"order": "DOGE/USD", "pos": "DOGEUSD", "weight": 0.06},
 }
 
@@ -159,7 +158,7 @@ def run_bot_forever():
     trading_client = TradingClient(api_key, secret_key, paper=True)
     data_client = CryptoHistoricalDataClient(api_key, secret_key)
 
-    print("⏳ Chargement des 7 modèles Intraday en mémoire...")
+    print("⏳ Chargement des 6 modèles Intraday en mémoire...")
     models = {}
     vec_norms = {}
     dummy_df = pd.DataFrame(np.zeros((100, len(FEATURE_COLS_INTRADAY) + 1)), columns=FEATURE_COLS_INTRADAY + ['Close'])
@@ -172,7 +171,7 @@ def run_bot_forever():
         vec_norms[code] = vn
         models[code] = PPO.load(f"./modele_intraday_{code}/best_model")
 
-    send_telegram("🚀 *Robot Intraday 24h/24 (7 Cryptos)* démarré et opérationnel !")
+    send_telegram("🚀 *Robot Intraday 24h/24 (6 Cryptos)* démarré et opérationnel !")
     last_ai_minute = -1
     last_daily_report_day = -1
 
@@ -201,4 +200,32 @@ def run_bot_forever():
 
                 trade_alerts = []
                 for code, cfg in PORTFOLIO_WEIGHTS.items():
-                    df_sym = bars_all.xs(cfg["
+                    df_sym = bars_all.xs(cfg["order"], level=0) if isinstance(bars_all.index, pd.MultiIndex) else bars_all
+                    df_feat = prepare_intraday_features(df_sym)
+                    if len(df_feat) < 60:
+                        continue
+
+                    pos = positions_map.get(cfg["pos"])
+                    pos_val = float(pos.market_value) if pos else 0.0
+                    pos_qty = float(pos.qty) if pos else 0.0
+                    unrealized_pnl = float(pos.unrealized_plpc) if pos else 0.0
+                    curr_price = float(df_feat['Close'].iloc[-1])
+
+                    pocket_budget = equity * cfg["weight"]
+                    exposure = min(pos_val / (pocket_budget + 1e-8), 1.0)
+
+                    market_window = df_feat[FEATURE_COLS_INTRADAY].values[-60:].astype(np.float32)
+                    port_state = np.full((60, 2), [exposure, unrealized_pnl], dtype=np.float32)
+                    raw_obs = np.expand_dims(np.hstack([market_window, port_state]), axis=0)
+                    norm_obs = vec_norms[code].normalize_obs(raw_obs)
+
+                    action, _ = models[code].predict(norm_obs, deterministic=True)
+                    target_ratio = ACTION_MAP[int(action[0])]
+                    target_val = pocket_budget * target_ratio
+                    diff_usd = target_val - pos_val
+
+                    # Filtre anti-surtrading : seuil de 12% de la poche
+                    if abs(diff_usd) >= pocket_budget * 0.12:
+                        if diff_usd > 0:
+                            cash_avail = float(trading_client.get_account().cash)
+                            buy_usd = round(min(diff_usd, cash_avail * 0.98),
