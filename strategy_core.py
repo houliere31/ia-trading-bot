@@ -83,6 +83,7 @@ def load_state() -> dict:
         "cooldowns": {},
         "last_eval_slot": "",
         "last_daily_report_date": "",
+        "last_multi_rebalance_date": "",
         "last_report_ts": 0.0,
     }
     target_path = STATE_FILE if os.path.exists(STATE_FILE) else (
@@ -94,7 +95,7 @@ def load_state() -> dict:
         with open(target_path, "r", encoding="utf-8") as f:
             raw = json.load(f)
         if isinstance(raw, dict) and (
-            "peaks" in raw or "cooldowns" in raw or "last_eval_slot" in raw or "last_rebalance_date" in raw
+            "peaks" in raw or "cooldowns" in raw or "last_eval_slot" in raw or "last_rebalance_date" in raw or "last_multi_rebalance_date" in raw
         ):
             return {
                 "peaks": {k: float(v) for k, v in raw.get("peaks", {}).items()},
@@ -103,6 +104,7 @@ def load_state() -> dict:
                 "last_daily_report_date": str(
                     raw.get("last_daily_report_date", raw.get("last_rebalance_date", ""))
                 ),
+                "last_multi_rebalance_date": str(raw.get("last_multi_rebalance_date", "")),
                 "last_report_ts": float(raw.get("last_report_ts", 0.0)),
             }
         if isinstance(raw, dict):
@@ -111,6 +113,7 @@ def load_state() -> dict:
                 "cooldowns": {},
                 "last_eval_slot": "",
                 "last_daily_report_date": "",
+                "last_multi_rebalance_date": "",
                 "last_report_ts": 0.0,
             }
     except Exception as e:
@@ -124,6 +127,7 @@ def save_state(state: dict) -> None:
         "cooldowns": dict(sorted(state.get("cooldowns", {}).items())),
         "last_eval_slot": str(state.get("last_eval_slot", "")),
         "last_daily_report_date": str(state.get("last_daily_report_date", "")),
+        "last_multi_rebalance_date": str(state.get("last_multi_rebalance_date", "")),
         "last_report_ts": round(float(state.get("last_report_ts", 0.0)), 1),
     }
     with open(STATE_FILE, "w", encoding="utf-8") as f:

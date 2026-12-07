@@ -1,15 +1,9 @@
-"""Surveillance Coupe-Circuit Anti-Krach Éclair (Exécution toutes les 2h via GitHub Actions).
+"""Surveillance Coupe-Circuit Anti-Krach Éclair 24h/24 (Actions US, ETFs ET Crypto).
 
-Corrections majeures :
-1. Fin du whipsaw destructeur à -7% : en crypto, une respiration intraday de 7-10% est normale.
-   La sortie normale est gérée proprement chaque jour par le signal de tendance + volatilité.
-   Ce garde-fou n'intervient qu'en cas de vrai krach éclair (-18% sous l'entrée ou -22% sous le sommet).
-2. Les deux seuils sont désormais cohérents et utiles :
-   - Stop-Loss initial à -18% protège dès l'entrée en position.
-   - Trailing Crash Stop à -22% protège les gains acquis après une forte hausse.
-3. Activation automatique d'un Cooldown de 72h après déclenchement pour interdire au robot
-   quotidien de racheter immédiatement dans la chute.
-4. Annulation préalable des ordres ouverts avant `close_position` (évite l'erreur Alpaca de titres bloqués).
+- Actions & ETFs US : Stop-Loss Krach -15% sous entrée / Trailing Anti-Krach -18% sous sommet
+  (exécuté uniquement pendant les horaires d'ouverture US ; l'ETF refuge SHY n'est jamais stoppé).
+- Crypto (BTC/ETH/SOL) : Stop-Loss Krach -18% sous entrée / Trailing Anti-Krach -22% sous sommet (24h/24).
+- Cooldown automatique de 72h après déclenchement.
 """
 import os
 from dotenv import load_dotenv
@@ -25,12 +19,16 @@ from strategy_core import (
     cancel_open_orders_for_symbol,
     send_telegram,
 )
+from multi_asset_engine import SAFE_CASH, alpaca_pos_to_yf, is_crypto_yf, yf_to_alpaca_order
 
 load_dotenv()
 api_key = os.getenv("ALPACA_API_KEY")
 secret_key = os.getenv("ALPACA_SECRET_KEY")
 tg_token = os.getenv("TELEGRAM_TOKEN")
 tg_chat_id = os.getenv("TELEGRAM_CHAT_ID")
+
+EQUITY_HARD_SL = -0.15
+EQUITY_TRAILING_DD = -0.18
 
 
 def check_trailing_and_stop_loss() -> None:
@@ -49,12 +47,23 @@ def check_trailing_and_stop_loss() -> None:
         print("Aucune position ouverte à surveiller.")
         return
 
+    us_market_open = bool(trading_client.get_clock().is_open)
     open_symbols = set()
     alertes = []
 
     for pos in positions:
         symbol = pos.symbol
         open_symbols.add(symbol)
+        if symbol == SAFE_CASH:
+            continue
+
+        yf_sym = alpaca_pos_to_yf(symbol)
+        is_crypto = is_crypto_yf(yf_sym)
+
+        # Les Actions/ETFs US ne peuvent être liquidés que pendant l'ouverture du marché US
+        if not is_crypto and not us_market_open:
+            continue
+
         current_price = float(pos.current_price)
         entry_price = float(pos.avg_entry_price)
         plpc = float(pos.unrealized_plpc)
@@ -62,23 +71,21 @@ def check_trailing_and_stop_loss() -> None:
 
         peak_price = max(peaks.get(symbol, entry_price), current_price, entry_price)
         peaks[symbol] = peak_price
-
         drawdown_from_peak = (current_price - peak_price) / peak_price
-        print(
-            f"{symbol} | Prix: {current_price:.4f}$ | Entrée: {entry_price:.4f}$ | "
-            f"Pic: {peak_price:.4f}$ | Recul pic: {drawdown_from_peak*100:+.2f}% | PnL: {plpc*100:+.2f}%"
-        )
 
-        if plpc <= FLASH_CRASH_HARD_SL:
-            cancel_open_orders_for_symbol(trading_client, symbol, symbol)
+        hard_sl = FLASH_CRASH_HARD_SL if is_crypto else EQUITY_HARD_SL
+        trail_dd = FLASH_CRASH_DRAWDOWN if is_crypto else EQUITY_TRAILING_DD
+
+        if plpc <= hard_sl:
+            cancel_open_orders_for_symbol(trading_client, yf_to_alpaca_order(yf_sym), symbol)
             trading_client.close_position(symbol)
             activate_cooldown(state, symbol, hours=COOLDOWN_HOURS)
             alertes.append(
                 f"🛑 *{symbol}* fermé par *Stop-Loss Krach* (`{plpc*100:.2f}%` | PnL: `{pl_usd:+,.2f}$`)\n"
                 f"   ↳ Cooldown activé pour `{COOLDOWN_HOURS}h`."
             )
-        elif drawdown_from_peak <= FLASH_CRASH_DRAWDOWN:
-            cancel_open_orders_for_symbol(trading_client, symbol, symbol)
+        elif drawdown_from_peak <= trail_dd:
+            cancel_open_orders_for_symbol(trading_client, yf_to_alpaca_order(yf_sym), symbol)
             trading_client.close_position(symbol)
             activate_cooldown(state, symbol, hours=COOLDOWN_HOURS)
             alertes.append(
@@ -86,7 +93,6 @@ def check_trailing_and_stop_loss() -> None:
                 f"   ↳ Cooldown activé pour `{COOLDOWN_HOURS}h`."
             )
 
-    # Nettoyer les pics des symboles qui ne sont plus en portefeuille (en conservant les cooldowns actifs !)
     for sym in list(peaks.keys()):
         if sym not in open_symbols:
             peaks.pop(sym, None)
@@ -95,7 +101,7 @@ def check_trailing_and_stop_loss() -> None:
 
     if alertes:
         msg = "⚠️ *COUPE-CIRCUIT ANTI-KRACH DÉCLENCHÉ*\n" + "\n".join(alertes)
-        print(msg)
+        print(msg, flush=True)
         send_telegram(msg, tg_token, tg_chat_id)
 
 
