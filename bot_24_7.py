@@ -21,6 +21,7 @@ from bot_live_multi import (
 from stop_loss_guard import check_trailing_and_stop_loss
 from multi_asset_engine import REBALANCE_INTERVAL_DAYS
 from strategy_core import current_4h_slot_utc, load_state, send_telegram
+from telegram_listener import start_telegram_listener
 
 load_dotenv()
 tg_token = os.getenv("TELEGRAM_TOKEN")
@@ -38,11 +39,13 @@ def _days_since(date_str: str, today_date: datetime.date) -> int:
 
 def run_bot_forever() -> None:
     print("🚀 Démarrage Daemon 24/7 — 2 Poches (50% Crypto 4h + 50% Actions/ETFs)...", flush=True)
+    start_telegram_listener(tg_token, tg_chat_id)
     send_telegram(
         "🚀 *Robot 24/7 Google Cloud — Mode 2 Poches (50/50)* actif !\n"
         "• ⚡ *Poche 1 Crypto (50%)* : BTC/ETH/SOL analysés *toutes les 4 heures* (24/7)\n"
         "• 🏛️ *Poche 2 Actions/ETFs (50%)* : Top 5 US parmi 35 actifs (0$ comm, tous les 10j ouvrés)\n"
-        "• 🛡️ *Surveillance anti-krach* : *toutes les 60 secondes*",
+        "• 🛡️ *Surveillance anti-krach* : *toutes les 60 secondes*\n"
+        "• 💬 *Commandes Telegram* : tape `/bilan` ou `/statut` à tout moment !",
         tg_token,
         tg_chat_id,
     )

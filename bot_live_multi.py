@@ -410,8 +410,8 @@ def run_equity_sleeve_rebalance(force_telegram: bool = False) -> bool:
     return True
 
 
-def send_daily_portfolio_summary() -> None:
-    """Bilan quotidien unique après la clôture US (21h15 UTC) montrant clairement les 2 poches."""
+def send_daily_portfolio_summary(update_daily_marker: bool = True) -> None:
+    """Envoie le bilan complet du portefeuille montrant clairement les 2 poches."""
     if not api_key or not secret_key:
         return
     trading_client = TradingClient(api_key, secret_key, paper=True)
@@ -431,7 +431,7 @@ def send_daily_portfolio_summary() -> None:
     equity_pos = [p for p in positions if not is_crypto_yf(alpaca_pos_to_yf(p.symbol))]
 
     lines = [
-        "📊 *Bilan Quotidien — Portefeuille 2 Poches (50% Crypto 4h / 50% Actions)*",
+        "📊 *Bilan Portefeuille — 2 Poches (50% Crypto 4h / 50% Actions)*",
         f"📅 {now_str}",
         f"💰 *Capital :* `{equity:,.2f} $` (`{tot_pnl:+,.2f} $` | {tot_pct:+.2f}%)",
         f"💵 *Cash libre (prêt 24/7 Crypto) :* `{cash:,.2f} $`",
@@ -453,9 +453,10 @@ def send_daily_portfolio_summary() -> None:
     else:
         lines.append("• Aucune position ouverte")
 
-    state["last_daily_report_date"] = today_str
-    state["last_report_ts"] = now_utc.timestamp()
-    save_state(state)
+    if update_daily_marker:
+        state["last_daily_report_date"] = today_str
+        state["last_report_ts"] = now_utc.timestamp()
+        save_state(state)
 
     msg = "\n".join(lines)
     print(msg, flush=True)
