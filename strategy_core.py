@@ -61,21 +61,26 @@ def send_telegram(message: str, tg_token: str | None, tg_chat_id: str | None) ->
 
 
 def load_state() -> dict:
-    """Charge l'état persistant (pics de prix + cooldowns après stop). Rétrocompatible avec l'ancien format."""
-    default = {"peaks": {}, "cooldowns": {}}
+    """Charge l'état persistant (pics de prix + cooldowns + date dernier rééquilibrage)."""
+    default = {"peaks": {}, "cooldowns": {}, "last_rebalance_date": ""}
     if not os.path.exists(STATE_FILE):
         return default
     try:
         with open(STATE_FILE, "r", encoding="utf-8") as f:
             raw = json.load(f)
-        if isinstance(raw, dict) and ("peaks" in raw or "cooldowns" in raw):
+        if isinstance(raw, dict) and ("peaks" in raw or "cooldowns" in raw or "last_rebalance_date" in raw):
             return {
                 "peaks": {k: float(v) for k, v in raw.get("peaks", {}).items()},
                 "cooldowns": dict(raw.get("cooldowns", {})),
+                "last_rebalance_date": str(raw.get("last_rebalance_date", "")),
             }
         if isinstance(raw, dict):
             # Migration transparente depuis l'ancien format {"BTCUSD": 48342.3, ...}
-            return {"peaks": {k: float(v) for k, v in raw.items() if isinstance(v, (int, float))}, "cooldowns": {}}
+            return {
+                "peaks": {k: float(v) for k, v in raw.items() if isinstance(v, (int, float))},
+                "cooldowns": {},
+                "last_rebalance_date": "",
+            }
     except Exception as e:
         print(f"Avertissement lecture {STATE_FILE} : {e}")
     return default
@@ -85,6 +90,7 @@ def save_state(state: dict) -> None:
     clean = {
         "peaks": {k: round(float(v), 6) for k, v in sorted(state.get("peaks", {}).items())},
         "cooldowns": dict(sorted(state.get("cooldowns", {}).items())),
+        "last_rebalance_date": str(state.get("last_rebalance_date", "")),
     }
     with open(STATE_FILE, "w", encoding="utf-8") as f:
         json.dump(clean, f, indent=2)

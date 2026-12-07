@@ -238,6 +238,7 @@ def run_trading_bot() -> None:
         log_entry[f"{code}_pos"] = round(pos_val_now, 2)
         log_entry[f"{code}_action"] = p["action_txt"]
 
+    state["last_rebalance_date"] = now_utc.strftime("%Y-%m-%d")
     save_state(state)
     append_trade_log(log_entry)
 

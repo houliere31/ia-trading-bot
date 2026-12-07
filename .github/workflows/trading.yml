@@ -1,15 +1,12 @@
-name: Robot Trading Quant Multi-Actifs
+name: Robot Trading Quant (Secours Manuel - Actif sur Google Cloud 24/7)
 
+# Planification automatique (cron) désactivée volontairement car le robot tourne 24h/24
+# sur la VM Google Cloud (bot_24_7.py) afin d'éviter tout doublon d'ordres sur Alpaca.
 on:
-  schedule:
-    # Rééquilibrage quotidien à 00h10 UTC (juste après la clôture de la bougie journalière crypto 00h00 UTC)
-    - cron: '10 0 * * *'
-    # Surveillance Coupe-Circuit Anti-Krach toutes les 2 heures (hors 00h UTC pour éviter tout chevauchement)
-    - cron: '0 2,4,6,8,10,12,14,16,18,20,22 * * *'
   workflow_dispatch:
     inputs:
       mode:
-        description: 'Action à exécuter manuellement'
+        description: 'Action manuelle de secours'
         required: false
         default: 'rebalance'
         type: choice
@@ -20,7 +17,6 @@ on:
 permissions:
   contents: write
 
-# Garantit qu'aucune exécution ne chevauche une autre sur le même compte Alpaca
 concurrency:
   group: trading-bot-alpaca
   cancel-in-progress: false
@@ -43,16 +39,15 @@ jobs:
           pip install --upgrade pip
           pip install -r requirements.txt
 
-      - name: Lancer le robot ou la surveillance anti-krach
+      - name: Execution manuelle
         env:
           ALPACA_API_KEY: ${{ secrets.ALPACA_API_KEY }}
           ALPACA_SECRET_KEY: ${{ secrets.ALPACA_SECRET_KEY }}
           TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-          GITHUB_EVENT_SCHEDULE: ${{ github.event.schedule }}
           DISPATCH_MODE: ${{ inputs.mode }}
         run: |
-          if [ "$GITHUB_EVENT_SCHEDULE" = "0 2,4,6,8,10,12,14,16,18,20,22 * * *" ] || [ "$DISPATCH_MODE" = "guard" ]; then
+          if [ "$DISPATCH_MODE" = "guard" ]; then
             python stop_loss_guard.py
           else
             python bot_live_multi.py
