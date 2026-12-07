@@ -1,11 +1,7 @@
 """Daemon 24h/24 pour VM Google Cloud (Moteur Hybride Multi-Timeframe 4h + Garde-fou 60s).
 
-Architecture la plus rentable validée par backtest (17 298 bougies horaires, frais Alpaca inclus) :
-- Toutes les 60 secondes : vérifie le prix réel de chaque position (coupe-circuit anti-krach éclair
-  -18% sous l'entrée / -22% sous le sommet + Cooldown 72h).
-- Toutes les 4 heures (6x/jour à 00h02, 04h02, 08h02, 12h02, 16h02, 20h02 UTC) : analyse les bougies
-  4h clôturées en combinant la Tendance Macro (20/60/120j), l'Accélération Tactique 4h (EMA 3j/10j)
-  et le Ciblage de Volatilité (65%).
+Double verrou anti-répétition (en mémoire RAM + sur disque bot_state_v2.json) :
+impossible d'exécuter ou d'envoyer le rapport plus d'une fois par créneau de 4 heures.
 """
 import os
 import time
@@ -31,6 +27,7 @@ def run_bot_forever() -> None:
         tg_chat_id,
     )
     first_cycle = True
+    evaluated_slot_ram = ""
 
     while True:
         try:
@@ -41,8 +38,12 @@ def run_bot_forever() -> None:
             # Attendre 2 minutes après le changement de bloc 4h pour que la bougie Alpaca soit 100% consolidée
             minutes_into_slot = (now_utc.hour % 4) * 60 + now_utc.minute
 
-            if state.get("last_eval_slot") != slot_str and (minutes_into_slot >= 2 or first_cycle):
+            already_done = (slot_str == evaluated_slot_ram) or (state.get("last_eval_slot") == slot_str)
+
+            if not already_done and (minutes_into_slot >= 2 or first_cycle):
                 print(f"[{now_utc.isoformat()}] Analyse bougies 4h (créneau {slot_str})...", flush=True)
+                # Verrouille en RAM AVANT même l'appel réseau pour interdire tout spam en cas d'erreur disque
+                evaluated_slot_ram = slot_str
                 run_trading_bot(force_telegram=first_cycle)
                 first_cycle = False
             else:

@@ -23,7 +23,9 @@ from alpaca.trading.enums import OrderSide, TimeInForce, OrderStatus
 from alpaca.data.requests import CryptoBarsRequest, CryptoLatestQuoteRequest
 from alpaca.data.timeframe import TimeFrame
 
-STATE_FILE = "trailing_highs.json"
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+STATE_FILE = os.path.join(BASE_DIR, "bot_state_v2.json")
+LEGACY_STATE_FILE = os.path.join(BASE_DIR, "trailing_highs.json")
 
 # Allocation maximale par actif (98% max investi, 2% tampon cash pour frais/slippage)
 PORTFOLIO_WEIGHTS = {
@@ -75,12 +77,21 @@ def current_4h_slot_utc(now_utc: datetime.datetime | None = None) -> str:
 
 
 def load_state() -> dict:
-    """Charge l'état persistant (pics + cooldowns + dernier créneau 4h évalué)."""
-    default = {"peaks": {}, "cooldowns": {}, "last_eval_slot": "", "last_daily_report_date": ""}
-    if not os.path.exists(STATE_FILE):
+    """Charge l'état persistant isolé (bot_state_v2.json), protégé contre tout ancien script."""
+    default = {
+        "peaks": {},
+        "cooldowns": {},
+        "last_eval_slot": "",
+        "last_daily_report_date": "",
+        "last_report_ts": 0.0,
+    }
+    target_path = STATE_FILE if os.path.exists(STATE_FILE) else (
+        LEGACY_STATE_FILE if os.path.exists(LEGACY_STATE_FILE) else None
+    )
+    if not target_path:
         return default
     try:
-        with open(STATE_FILE, "r", encoding="utf-8") as f:
+        with open(target_path, "r", encoding="utf-8") as f:
             raw = json.load(f)
         if isinstance(raw, dict) and (
             "peaks" in raw or "cooldowns" in raw or "last_eval_slot" in raw or "last_rebalance_date" in raw
@@ -92,6 +103,7 @@ def load_state() -> dict:
                 "last_daily_report_date": str(
                     raw.get("last_daily_report_date", raw.get("last_rebalance_date", ""))
                 ),
+                "last_report_ts": float(raw.get("last_report_ts", 0.0)),
             }
         if isinstance(raw, dict):
             return {
@@ -99,9 +111,10 @@ def load_state() -> dict:
                 "cooldowns": {},
                 "last_eval_slot": "",
                 "last_daily_report_date": "",
+                "last_report_ts": 0.0,
             }
     except Exception as e:
-        print(f"Avertissement lecture {STATE_FILE} : {e}")
+        print(f"Avertissement lecture {target_path} : {e}")
     return default
 
 
@@ -111,6 +124,7 @@ def save_state(state: dict) -> None:
         "cooldowns": dict(sorted(state.get("cooldowns", {}).items())),
         "last_eval_slot": str(state.get("last_eval_slot", "")),
         "last_daily_report_date": str(state.get("last_daily_report_date", "")),
+        "last_report_ts": round(float(state.get("last_report_ts", 0.0)), 1),
     }
     with open(STATE_FILE, "w", encoding="utf-8") as f:
         json.dump(clean, f, indent=2)

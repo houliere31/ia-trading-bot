@@ -15,6 +15,7 @@ from alpaca.trading.enums import OrderSide
 from alpaca.data.historical import CryptoHistoricalDataClient
 
 from strategy_core import (
+    BASE_DIR,
     PORTFOLIO_WEIGHTS,
     REBALANCE_HYSTERESIS,
     current_4h_slot_utc,
@@ -35,7 +36,7 @@ tg_token = os.getenv("TELEGRAM_TOKEN")
 tg_chat_id = os.getenv("TELEGRAM_CHAT_ID")
 
 INITIAL_CAPITAL = 100000.0
-LOG_FILE = "trades_log.csv"
+LOG_FILE = os.path.join(BASE_DIR, "trades_log.csv")
 
 
 def append_trade_log(row_dict: dict) -> None:
@@ -241,18 +242,23 @@ def run_trading_bot(force_telegram: bool = False) -> None:
         log_entry[f"{code}_pos"] = round(pos_val_now, 2)
         log_entry[f"{code}_action"] = p["action_txt"]
 
+    now_ts = now_utc.timestamp()
+    recent_report = (now_ts - float(state.get("last_report_ts", 0.0))) < 300.0
+    should_notify = any_traded or is_new_day_report or (force_telegram and not recent_report)
+
     state["last_eval_slot"] = slot_str
-    if force_telegram or any_traded or is_new_day_report:
+    if should_notify:
         state["last_daily_report_date"] = today_str
+        state["last_report_ts"] = now_ts
 
     save_state(state)
-    if any_traded or is_new_day_report or force_telegram:
+    if should_notify:
         append_trade_log(log_entry)
 
     message_final = "\n".join(rapport)
     print(message_final, flush=True)
 
-    if force_telegram or any_traded or is_new_day_report:
+    if should_notify:
         send_telegram(message_final, tg_token, tg_chat_id)
 
 

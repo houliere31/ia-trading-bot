@@ -57,7 +57,7 @@ jobs:
         run: |
           git config --local user.email "github-actions[bot]@users.noreply.github.com"
           git config --local user.name "github-actions[bot]"
-          git add trades_log.csv trailing_highs.json 2>/dev/null || true
+          git add trades_log.csv bot_state_v2.json trailing_highs.json 2>/dev/null || true
           if ! git diff --staged --quiet; then
             git commit -m "Auto-update journal et etat trading"
             git pull --rebase origin main
