@@ -3,4 +3,3 @@ pandas
 yfinance
 alpaca-py
 python-dotenv
-google-genai>=3.5.0

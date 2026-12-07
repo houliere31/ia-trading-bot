@@ -14,6 +14,7 @@ import urllib.parse
 
 from strategy_core import load_state, send_telegram
 from bot_live_multi import send_daily_portfolio_summary
+from gemini_news_guard import evaluate_macro_risk
 
 
 def _tg_api(tg_token: str, method: str, params: dict | None = None, timeout: int = 30) -> dict:
@@ -45,14 +46,14 @@ def _send_status(tg_token: str, tg_chat_id: str) -> None:
     now_utc = datetime.datetime.now(datetime.timezone.utc)
     cds = state.get("cooldowns", {})
     cd_str = ", ".join(cds.keys()) if cds else "Aucun"
-    gemini_on = "Actif" if os.getenv("GEMINI_API_KEY", "").strip() else "En veille (clé non définie)"
+    macro = evaluate_macro_risk(["BTC", "SPY"])
     msg = (
         "🤖 *Statut du Robot 24/7 (Google Cloud)*\n"
         f"🕒 Heure UTC : `{now_utc.strftime('%d/%m/%Y %H:%M UTC')}`\n"
         f"⚡ Dernier créneau Crypto 4h : `{state.get('last_eval_slot') or 'En attente'}`\n"
         f"🏛️ Dernier rééquilibrage Actions US : `{state.get('last_multi_rebalance_date') or 'Aucun'}`\n"
         f"⏸️ Cooldowns actifs : `{cd_str}`\n"
-        f"🧠 Filtre IA Gemini : `{gemini_on}`\n"
+        f"🛡️ Filtre Macro (Gratuit) : `{macro['risk_level']}` (×{macro['exposure_multiplier']:.1f}) — _{macro['summary']}_\n"
         "💡 Tape `/bilan` à tout moment pour voir tes positions."
     )
     send_telegram(msg, tg_token, tg_chat_id)
