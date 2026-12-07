@@ -28,6 +28,7 @@ from strategy_core import (
     execute_smart_order,
     send_telegram,
 )
+from gemini_news_guard import evaluate_macro_risk
 
 load_dotenv()
 api_key = os.getenv("ALPACA_API_KEY")
@@ -92,6 +93,20 @@ def run_trading_bot(force_telegram: bool = False) -> None:
     positions_map = {p.symbol: p for p in trading_client.get_all_positions()}
 
     # 2. Analyse des bougies 4h UTC clôturées (Macro 20/60/120j + Tactique 4h EMA 3j/10j + Vol Target)
+    raw_signals = {}
+    for code, cfg in PORTFOLIO_WEIGHTS.items():
+        df_4h = fetch_closed_4h_bars(data_client, cfg["alpaca_order"], lookback_days=135)
+        raw_signals[code] = compute_signal_for_asset(df_4h)
+
+    # 2b. Filtre IA Gemini (Actualités & Krachs Macro des dernières 24h)
+    # Interroge Gemini uniquement s'il y a un signal haussier ou une position ouverte (ou lors du bilan quotidien)
+    has_exposure_or_buy = any(s["pocket_ratio"] > 0 for s in raw_signals.values()) or bool(positions_map)
+    if has_exposure_or_buy or force_telegram or (state.get("last_daily_report_date") != today_str):
+        macro_guard = evaluate_macro_risk(list(PORTFOLIO_WEIGHTS.keys()))
+    else:
+        macro_guard = {"enabled": False, "risk_level": "VEILLE", "exposure_multiplier": 1.0, "summary": "100% Cash"}
+    macro_mult = float(macro_guard["exposure_multiplier"])
+
     plans = {}
     for code, cfg in PORTFOLIO_WEIGHTS.items():
         pos_sym = cfg["alpaca_pos"]
@@ -100,8 +115,7 @@ def run_trading_bot(force_telegram: bool = False) -> None:
         pos_val = float(pos.market_value) if pos else 0.0
         unrealized_plpc = float(pos.unrealized_plpc) * 100.0 if pos else 0.0
 
-        df_4h = fetch_closed_4h_bars(data_client, cfg["alpaca_order"], lookback_days=135)
-        sig = compute_signal_for_asset(df_4h)
+        sig = raw_signals[code]
         current_price = float(pos.current_price) if pos else sig["last_close"]
 
         if pos_qty > 0:
@@ -111,7 +125,7 @@ def run_trading_bot(force_telegram: bool = False) -> None:
             peaks.pop(pos_sym, None)
 
         in_cd, cd_txt = is_in_cooldown(state, pos_sym, now_utc)
-        target_ratio = 0.0 if in_cd else sig["pocket_ratio"]
+        target_ratio = 0.0 if in_cd else round(sig["pocket_ratio"] * macro_mult, 4)
 
         pocket_budget = equity * cfg["weight"]
         target_val = pocket_budget * target_ratio
@@ -212,8 +226,12 @@ def run_trading_bot(force_telegram: bool = False) -> None:
         f"💰 *Capital :* `{equity_after:,.2f} $`",
         f"📈 *Perf. totale :* `{total_pnl:+,.2f} $` ({total_pct:+.2f}%)",
         f"💵 *Cash dispo :* `{cash_after:,.2f} $`",
-        "",
     ]
+    if macro_guard.get("enabled"):
+        rapport.append(
+            f"🧠 *Filtre Gemini :* `{macro_guard['risk_level']}` (×{macro_mult:.1f}) — _{macro_guard['summary']}_"
+        )
+    rapport.append("")
     if orphan_notes:
         rapport.extend(orphan_notes)
         rapport.append("")
