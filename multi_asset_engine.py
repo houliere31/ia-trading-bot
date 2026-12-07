@@ -34,14 +34,14 @@ CRYPTOS_YF = ["BTC-USD", "ETH-USD", "SOL-USD"]
 UNIVERSE_YF = ETFS + STOCKS + CRYPTOS_YF
 ALL_DOWNLOAD_TICKERS = UNIVERSE_YF + [SAFE_CASH]
 
-# Paramètres validés par backtest (Instit 38a Top-8 Equal, 10 jours ouvrés)
-TOP_N = 8
-KEEP_BUFFER = 12
-REBALANCE_INTERVAL_DAYS = 14  # ~10 jours ouvrés (2 semaines calendaires)
-MAX_SINGLE_WEIGHT = 0.20
-MAX_CRYPTO_TOTAL = 0.35
-TARGET_PORT_VOL = 0.30
-MIN_TRADE_WEIGHT_DIFF = 0.03  # Ne rééquilibre une ligne que si l'écart dépasse 3% du capital
+# Paramètres Poche 2 (Actions, ETFs & Or US — 50% du capital total)
+EQUITY_SLEEVE_WEIGHT = 0.49   # 49% max en Actions/ETFs/Or/SHY (laisse 50% libre 24/7 pour la Poche Crypto 4h)
+CRYPTO_SLEEVE_WEIGHT = 0.49   # 49% max en Crypto 4h (BTC 22.5% + ETH 15% + SOL 11.5%)
+TOP_N_EQUITIES = 5
+KEEP_BUFFER_EQUITIES = 8
+REBALANCE_INTERVAL_DAYS = 14  # ~10 jours ouvrés pour la Poche Actions/ETFs
+MAX_SINGLE_EQUITY_WEIGHT = 0.12
+MIN_TRADE_WEIGHT_DIFF = 0.025
 
 
 def is_crypto_yf(ticker: str) -> bool:
@@ -98,28 +98,30 @@ def fetch_closed_multi_asset_closes(lookback_days: int = 420) -> pd.DataFrame:
     return closes
 
 
-def compute_multi_asset_targets(
+def compute_equity_sleeve_targets(
     closes: pd.DataFrame,
-    currently_held_yf: set[str],
+    currently_held_equities: set[str],
     cooldown_pos_symbols: set[str] | None = None,
     macro_multiplier: float = 1.0,
+    sleeve_budget_ratio: float = EQUITY_SLEEVE_WEIGHT,
 ) -> dict:
-    """Calcule l'allocation cible complète sur les 39 actifs (somme <= 98% avec SHY en refuge)."""
+    """Calcule l'allocation cible de la Poche 2 (Actions, ETFs & Or US, max 49% du capital total).
+    Sélectionne le Top 5 parmi 35 ETFs & Actions US (avec Rank Buffer Top 8) et place l'excédent en SHY.
+    """
     cooldown_pos_symbols = cooldown_pos_symbols or set()
-    available = [t for t in UNIVERSE_YF if t in closes.columns and closes[t].dropna().shape[0] >= 255]
+    equity_universe = [t for t in ETFS + STOCKS if t in closes.columns and closes[t].dropna().shape[0] >= 255]
 
-    if SAFE_CASH not in closes.columns or len(available) < 5:
-        raise RuntimeError(f"Données historiques insuffisantes ({len(available)} actifs valides).")
+    if SAFE_CASH not in closes.columns or len(equity_universe) < 5:
+        raise RuntimeError(f"Données historiques Actions/ETFs insuffisantes ({len(equity_universe)} actifs).")
 
     shy = closes[SAFE_CASH].dropna()
     shy_r126 = float(shy.iloc[-1] / shy.iloc[-127] - 1.0) if len(shy) > 127 else 0.02
 
     metrics = {}
-    for t in available:
+    for t in equity_universe:
         c = closes[t].dropna()
         if len(c) < 255:
             continue
-
         ret = c.pct_change()
         rv = float(max(ret.iloc[-20:].std() * np.sqrt(252.0), 0.06))
         px = float(c.iloc[-1])
@@ -127,14 +129,13 @@ def compute_multi_asset_targets(
         sma200 = float(c.iloc[-200:].mean())
 
         # Skip 5 jours sur actions/ETFs (élimine le bruit de retour à la moyenne court terme)
-        ref_idx = -6 if not is_crypto_yf(t) else -1
-        c_ref = float(c.iloc[ref_idx])
+        c_ref = float(c.iloc[-6])
         r63 = c_ref / float(c.iloc[-64]) - 1.0
         r126 = c_ref / float(c.iloc[-127]) - 1.0
         r252 = c_ref / float(c.iloc[-253]) - 1.0
 
         abs_ok = (px > sma100) and ((r126 > shy_r126) or (px > sma200))
-        in_cd = yf_to_alpaca_pos(t) in cooldown_pos_symbols
+        in_cd = t in cooldown_pos_symbols
 
         blend = 0.35 * r63 + 0.40 * r126 + 0.25 * r252
         score = (blend / (rv + 0.10)) if (abs_ok and not in_cd) else -999.0
@@ -146,66 +147,37 @@ def compute_multi_asset_targets(
             "r126": r126,
             "vol": rv,
             "abs_ok": abs_ok,
-            "in_cooldown": in_cd,
         }
 
-    # Classement décroissant des actifs haussiers positifs
     ranked = [
         t for t, m in sorted(metrics.items(), key=lambda kv: kv[1]["score"], reverse=True)
         if m["score"] > 0.0
     ]
 
-    # Rank Buffer Top 12 : conserve les positions existantes encore solides pour limiter la rotation
-    chosen = [t for t in ranked[:KEEP_BUFFER] if t in currently_held_yf]
+    chosen = [t for t in ranked[:KEEP_BUFFER_EQUITIES] if t in currently_held_equities]
     for t in ranked:
-        if len(chosen) >= TOP_N:
+        if len(chosen) >= TOP_N_EQUITIES:
             break
         if t not in chosen:
             chosen.append(t)
 
-    # Pondération égale plafonnée (meilleur rendement & 75% mois positifs au backtest) + contrôle du risque
-    targets_yf = {}
+    targets = {}
     if chosen and macro_multiplier > 0.0:
-        raw_w = {t: min(0.98 / len(chosen), MAX_SINGLE_WEIGHT) for t in chosen}
-
-        # Plafond global Crypto (35% max)
-        crypto_sum = sum(raw_w[t] for t in chosen if is_crypto_yf(t))
-        if crypto_sum > MAX_CRYPTO_TOTAL and crypto_sum > 0:
-            scale_c = MAX_CRYPTO_TOTAL / crypto_sum
-            for t in chosen:
-                if is_crypto_yf(t):
-                    raw_w[t] *= scale_c
-
-        # Redistribution de l'excédent vers les actifs non-crypto si disponibles
-        non_c = [t for t in chosen if not is_crypto_yf(t)]
-        rem = 0.98 - sum(raw_w.values())
-        if rem > 0.01 and non_c:
-            for t in non_c:
-                raw_w[t] += min(rem / len(non_c), max(0.0, MAX_SINGLE_WEIGHT - raw_w[t]))
-
-        # Ciblage de volatilité globale du portefeuille (<= 30% annualisé)
-        port_vol_est = float(np.sqrt(sum((raw_w[t] * metrics[t]["vol"]) ** 2 for t in chosen) * 1.6))
-        if port_vol_est > TARGET_PORT_VOL and port_vol_est > 0:
-            v_scale = TARGET_PORT_VOL / port_vol_est
-            for t in chosen:
-                raw_w[t] *= v_scale
-
-        # Application du filtre IA Gemini (1.0 normal, 0.5 tension, 0.0 crise majeure)
+        w_each = min(sleeve_budget_ratio / len(chosen), MAX_SINGLE_EQUITY_WEIGHT)
         for t in chosen:
-            w_final = round(raw_w[t] * macro_multiplier, 4)
+            w_final = round(w_each * macro_multiplier, 4)
             if w_final >= 0.02:
-                targets_yf[t] = w_final
+                targets[t] = w_final
 
-    # Le reste du capital travaille automatiquement dans le refuge rémunéré SHY (Bons du Trésor US)
-    invested = sum(targets_yf.values())
-    shy_weight = round(max(0.0, 0.98 - invested), 4)
-    if shy_weight >= 0.02:
-        targets_yf[SAFE_CASH] = shy_weight
+    # Tout capital inutilisé de la Poche Actions/ETFs travaille en SHY (Bons du Trésor US)
+    invested = sum(targets.values())
+    shy_w = round(max(0.0, sleeve_budget_ratio - invested), 4)
+    if shy_w >= 0.02:
+        targets[SAFE_CASH] = shy_w
 
     return {
-        "targets_yf": targets_yf,
+        "targets": targets,
         "chosen": chosen,
-        "ranked_top10": ranked[:10],
+        "ranked_top8": ranked[:8],
         "metrics": metrics,
-        "shy_r126": shy_r126,
     }
