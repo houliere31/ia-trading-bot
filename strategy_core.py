@@ -15,6 +15,7 @@ import time
 import datetime
 import urllib.request
 import urllib.parse
+import urllib.error
 import numpy as np
 import pandas as pd
 
@@ -53,20 +54,50 @@ FLASH_CRASH_HARD_SL = -0.18   # Coupe si perte latente >= -18% sous le prix d'en
 COOLDOWN_HOURS = 72           # 72h de pause après un coupe-circuit anti-krach
 
 
-def send_telegram(message: str, tg_token: str | None, tg_chat_id: str | None) -> None:
+def send_telegram(message: str, tg_token: str | None, tg_chat_id: str | None) -> bool:
+    """Envoie une notification Telegram de façon fiable (3 tentatives + repli texte brut si erreur Markdown)."""
     if not tg_token or not tg_chat_id:
-        print("Secrets Telegram manquants, notification ignorée.")
-        return
+        print("Secrets Telegram manquants, notification ignorée.", flush=True)
+        return False
+
     url = f"https://api.telegram.org/bot{tg_token}/sendMessage"
-    data = urllib.parse.urlencode({
-        "chat_id": tg_chat_id,
-        "text": message,
-        "parse_mode": "Markdown",
-    }).encode("utf-8")
-    try:
-        urllib.request.urlopen(urllib.request.Request(url, data=data), timeout=10)
-    except Exception as e:
-        print(f"Erreur envoi Telegram : {e}")
+    # Tronquer à 4000 caractères (limite Telegram = 4096)
+    safe_msg = message[:4000]
+
+    for parse_mode in ("Markdown", None):
+        payload = {"chat_id": tg_chat_id, "text": safe_msg}
+        if parse_mode:
+            payload["parse_mode"] = parse_mode
+        data = urllib.parse.urlencode(payload).encode("utf-8")
+
+        for attempt in range(1, 4):
+            try:
+                req = urllib.request.Request(
+                    url,
+                    data=data,
+                    headers={"Connection": "close", "User-Agent": "IA-Trading-Bot/2.0"},
+                )
+                with urllib.request.urlopen(req, timeout=15) as resp:
+                    if resp.status == 200:
+                        print("✅ Notification Telegram envoyée.", flush=True)
+                        return True
+            except urllib.error.HTTPError as http_err:
+                body = ""
+                try:
+                    body = http_err.read().decode("utf-8", errors="ignore")
+                except Exception:
+                    pass
+                print(f"Erreur HTTP Telegram (mode={parse_mode}, essai {attempt}/3) : {http_err.code} {body}", flush=True)
+                if http_err.code == 400 and parse_mode is not None:
+                    # Erreur de formatage Markdown -> bascule immédiate en texte brut
+                    break
+                time.sleep(2 * attempt)
+            except Exception as e:
+                print(f"Erreur réseau Telegram (mode={parse_mode}, essai {attempt}/3) : {e}", flush=True)
+                time.sleep(2 * attempt)
+
+    print("❌ Échec définitif de l'envoi Telegram après retries.", flush=True)
+    return False
 
 
 def current_4h_slot_utc(now_utc: datetime.datetime | None = None) -> str:
