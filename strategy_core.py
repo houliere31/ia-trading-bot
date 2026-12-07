@@ -100,6 +100,54 @@ def send_telegram(message: str, tg_token: str | None, tg_chat_id: str | None) ->
     return False
 
 
+def send_telegram_photo(image_bytes: bytes, caption: str, tg_token: str | None, tg_chat_id: str | None) -> bool:
+    """Envoie une image PNG (graphique) sur Telegram via multipart/form-data (3 tentatives)."""
+    if not tg_token or not tg_chat_id:
+        return False
+    url = f"https://api.telegram.org/bot{tg_token}/sendPhoto"
+    boundary = "----IATradingBotBoundary7890"
+    safe_caption = caption[:1000]
+
+    for parse_mode in ("Markdown", None):
+        parts = []
+        parts.append(f"--{boundary}\r\nContent-Disposition: form-data; name=\"chat_id\"\r\n\r\n{tg_chat_id}\r\n".encode())
+        parts.append(f"--{boundary}\r\nContent-Disposition: form-data; name=\"caption\"\r\n\r\n{safe_caption}\r\n".encode())
+        if parse_mode:
+            parts.append(f"--{boundary}\r\nContent-Disposition: form-data; name=\"parse_mode\"\r\n\r\n{parse_mode}\r\n".encode())
+        parts.append(
+            f"--{boundary}\r\nContent-Disposition: form-data; name=\"photo\"; filename=\"chart.png\"\r\n"
+            f"Content-Type: image/png\r\n\r\n".encode()
+            + image_bytes
+            + b"\r\n"
+        )
+        parts.append(f"--{boundary}--\r\n".encode())
+        body = b"".join(parts)
+
+        for attempt in range(1, 4):
+            try:
+                req = urllib.request.Request(
+                    url,
+                    data=body,
+                    headers={
+                        "Content-Type": f"multipart/form-data; boundary={boundary}",
+                        "Connection": "close",
+                        "User-Agent": "IA-Trading-Bot/2.0",
+                    },
+                )
+                with urllib.request.urlopen(req, timeout=20) as resp:
+                    if resp.status == 200:
+                        print("✅ Graphique Telegram envoyé.", flush=True)
+                        return True
+            except urllib.error.HTTPError as http_err:
+                if http_err.code == 400 and parse_mode is not None:
+                    break
+                time.sleep(2 * attempt)
+            except Exception as e:
+                print(f"Erreur envoi photo Telegram (essai {attempt}/3) : {e}", flush=True)
+                time.sleep(2 * attempt)
+    return False
+
+
 def current_4h_slot_utc(now_utc: datetime.datetime | None = None) -> str:
     """Identifiant unique du créneau 4h UTC courant (ex: '2026-12-07T16')."""
     now_utc = now_utc or datetime.datetime.now(datetime.timezone.utc)

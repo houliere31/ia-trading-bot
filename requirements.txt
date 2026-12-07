@@ -3,3 +3,4 @@ pandas
 yfinance
 alpaca-py
 python-dotenv
+matplotlib
