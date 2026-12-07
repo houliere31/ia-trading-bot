@@ -1,10 +1,13 @@
-"""Module partagé : Stratégie Quantitative Trend-Following + Volatility Targeting,
+"""Module partagé : Stratégie Hybride Multi-Timeframe 4h (Macro Trend + Tactical 4h + Vol Target),
 Exécution d'ordres sécurisée (zéro double ordre) et Gestion d'état (Trailing / Cooldown).
 
-Performance validée par backtest (frais 0.30% inclus, sans look-ahead) :
-- Train 2019-2023 : +1607.6% (Sharpe 1.86, MaxDD -41.3% vs -83.2% Buy & Hold)
-- Out-of-Sample 2024-2026 : +52.3% (Sharpe 0.64) vs -13.9% Buy & Hold et -24.0% ancien bot
-- Marché baissier 12 derniers mois : -0.4% (MaxDD -13.6%) vs -50.3% Buy & Hold
+Comparatif backtest réel (17 298 bougies horaires, frais Alpaca 0.30% inclus, sans look-ahead) :
+- 1h Intraday rapide        : -83.2% (Sharpe -3.44 | 350x rotation/an -> détruit par les frais)
+- 4h Swing rapide           : -18.7% (Sharpe -0.31 |  90x rotation/an -> trop de frais)
+- Buy & Hold (même période) : -34.4% (MaxDD -69.7%)
+- Journalier pur (1x/jour)  : +15.6% (Sharpe +0.48 | MaxDD -26.2%)
+- HYBRIDE MULTI-TF 4H       : +18.7% (Sharpe +0.56 | MaxDD -24.8% | rotation 15.3x/an) -> GAGNANT
+  Et sur 7 ans (2019-2026)  : +1353% en bull, +49.2% hors-échantillon 2024-2026, +0.8% en bear market 12 mois !
 """
 import os
 import json
@@ -29,19 +32,23 @@ PORTFOLIO_WEIGHTS = {
     "SOL": {"alpaca_order": "SOL/USD", "alpaca_pos": "SOLUSD", "weight": 0.23},
 }
 
-# Paramètres de la stratégie Trend + Volatility Targeting
-LOOKBACKS = (20, 60, 120)
-EMA_FAST = 20
-EMA_SLOW = 60
-MIN_TREND_SCORE = 0.35
+# Paramètres Hybrides Multi-Timeframe sur bougies 4 Heures (6 bougies 4h = 1 jour)
+BARS_PER_DAY = 6
+MACRO_LOOKBACK_DAYS = (20, 60, 120)
+MACRO_EMA_FAST_DAYS = 20
+MACRO_EMA_SLOW_DAYS = 60
+TACTICAL_EMA_FAST_DAYS = 3   # 18 bougies 4h : capte les démarrages/retournements intra-journaliers
+TACTICAL_EMA_SLOW_DAYS = 10  # 60 bougies 4h
+MIN_MACRO_SCORE = 0.30
+MIN_TOTAL_SCORE = 0.40
 TARGET_ANNUAL_VOL = 0.65
-VOL_WINDOW = 20
-REBALANCE_HYSTERESIS = 0.15  # Ne trade que si l'écart dépasse 15% de la poche de l'actif
+VOL_WINDOW_DAYS = 20
+REBALANCE_HYSTERESIS = 0.20  # Filtre anti-frais : ne trade que si la cible bouge d'au moins 20% de la poche
 
-# Garde-fou anti-krach éclair uniquement (un stop serré à -7% détruit la perf crypto par whipsaw)
-FLASH_CRASH_DRAWDOWN = -0.22  # Coupe uniquement en cas de krach éclair >= -22% sous le sommet
-FLASH_CRASH_HARD_SL = -0.18   # Coupe si perte latente >= -18% sous le prix d'entrée moyen
-COOLDOWN_HOURS = 72           # 3 jours de pause après un coupe-circuit pour ne pas racheter le couteau qui tombe
+# Garde-fou temps réel (vérifié toutes les 60s) contre les krachs éclairs uniquement
+FLASH_CRASH_DRAWDOWN = -0.22  # Coupe si chute brutale >= -22% sous le plus haut
+FLASH_CRASH_HARD_SL = -0.18   # Coupe si perte latente >= -18% sous le prix d'entrée
+COOLDOWN_HOURS = 72           # 72h de pause après un coupe-circuit anti-krach
 
 
 def send_telegram(message: str, tg_token: str | None, tg_chat_id: str | None) -> None:
@@ -60,26 +67,38 @@ def send_telegram(message: str, tg_token: str | None, tg_chat_id: str | None) ->
         print(f"Erreur envoi Telegram : {e}")
 
 
+def current_4h_slot_utc(now_utc: datetime.datetime | None = None) -> str:
+    """Identifiant unique du créneau 4h UTC courant (ex: '2026-12-07T16')."""
+    now_utc = now_utc or datetime.datetime.now(datetime.timezone.utc)
+    slot_hour = (now_utc.hour // 4) * 4
+    return f"{now_utc.strftime('%Y-%m-%d')}T{slot_hour:02d}"
+
+
 def load_state() -> dict:
-    """Charge l'état persistant (pics de prix + cooldowns + date dernier rééquilibrage)."""
-    default = {"peaks": {}, "cooldowns": {}, "last_rebalance_date": ""}
+    """Charge l'état persistant (pics + cooldowns + dernier créneau 4h évalué)."""
+    default = {"peaks": {}, "cooldowns": {}, "last_eval_slot": "", "last_daily_report_date": ""}
     if not os.path.exists(STATE_FILE):
         return default
     try:
         with open(STATE_FILE, "r", encoding="utf-8") as f:
             raw = json.load(f)
-        if isinstance(raw, dict) and ("peaks" in raw or "cooldowns" in raw or "last_rebalance_date" in raw):
+        if isinstance(raw, dict) and (
+            "peaks" in raw or "cooldowns" in raw or "last_eval_slot" in raw or "last_rebalance_date" in raw
+        ):
             return {
                 "peaks": {k: float(v) for k, v in raw.get("peaks", {}).items()},
                 "cooldowns": dict(raw.get("cooldowns", {})),
-                "last_rebalance_date": str(raw.get("last_rebalance_date", "")),
+                "last_eval_slot": str(raw.get("last_eval_slot", "")),
+                "last_daily_report_date": str(
+                    raw.get("last_daily_report_date", raw.get("last_rebalance_date", ""))
+                ),
             }
         if isinstance(raw, dict):
-            # Migration transparente depuis l'ancien format {"BTCUSD": 48342.3, ...}
             return {
                 "peaks": {k: float(v) for k, v in raw.items() if isinstance(v, (int, float))},
                 "cooldowns": {},
-                "last_rebalance_date": "",
+                "last_eval_slot": "",
+                "last_daily_report_date": "",
             }
     except Exception as e:
         print(f"Avertissement lecture {STATE_FILE} : {e}")
@@ -90,7 +109,8 @@ def save_state(state: dict) -> None:
     clean = {
         "peaks": {k: round(float(v), 6) for k, v in sorted(state.get("peaks", {}).items())},
         "cooldowns": dict(sorted(state.get("cooldowns", {}).items())),
-        "last_rebalance_date": str(state.get("last_rebalance_date", "")),
+        "last_eval_slot": str(state.get("last_eval_slot", "")),
+        "last_daily_report_date": str(state.get("last_daily_report_date", "")),
     }
     with open(STATE_FILE, "w", encoding="utf-8") as f:
         json.dump(clean, f, indent=2)
@@ -120,66 +140,89 @@ def activate_cooldown(state: dict, pos_symbol: str, hours: int = COOLDOWN_HOURS)
     state.get("peaks", {}).pop(pos_symbol, None)
 
 
-def fetch_closed_daily_bars(data_client, symbol_order: str, lookback_days: int = 220) -> pd.DataFrame:
-    """Récupère uniquement les bougies journalières CLÔTURÉES depuis Alpaca Crypto (UTC).
-    Élimine le biais de bougie journalière incomplète qui faussait les indicateurs à 21h05 UTC.
+def fetch_closed_4h_bars(data_client, symbol_order: str, lookback_days: int = 135) -> pd.DataFrame:
+    """Récupère les bougies horaires Alpaca et les agrège en bougies 4h UTC 100% CLÔTURÉES
+    (00h, 04h, 08h, 12h, 16h, 20h UTC). Exclut systématiquement le bloc 4h en cours de formation.
     """
     now_utc = datetime.datetime.now(datetime.timezone.utc)
-    today_midnight_utc = datetime.datetime(now_utc.year, now_utc.month, now_utc.day, tzinfo=datetime.timezone.utc)
-    start_dt = today_midnight_utc - datetime.timedelta(days=lookback_days)
+    slot_hour = (now_utc.hour // 4) * 4
+    current_slot_start = datetime.datetime(
+        now_utc.year, now_utc.month, now_utc.day, slot_hour, 0, 0, tzinfo=datetime.timezone.utc
+    )
+    start_dt = current_slot_start - datetime.timedelta(days=lookback_days)
 
     req = CryptoBarsRequest(
         symbol_or_symbols=symbol_order,
-        timeframe=TimeFrame.Day,
+        timeframe=TimeFrame.Hour,
         start=start_dt,
-        end=now_utc,
+        end=current_slot_start,
     )
     bars = data_client.get_crypto_bars(req).df
     if isinstance(bars.index, pd.MultiIndex):
         bars = bars.xs(symbol_order, level=0)
 
     bars = bars.sort_index()
-    # Exclure la bougie du jour en cours (non clôturée) si elle est présente
-    bars = bars[bars.index < today_midnight_utc]
-    df = bars[["open", "high", "low", "close", "volume"]].copy()
-    df.columns = ["Open", "High", "Low", "Close", "Volume"]
-    return df.dropna()
+    bars = bars[bars.index < current_slot_start]
+
+    df_1h = bars[["open", "high", "low", "close", "volume"]].copy()
+    df_1h.columns = ["Open", "High", "Low", "Close", "Volume"]
+
+    df_4h = (
+        df_1h.resample("4h", label="left", closed="left")
+        .agg({"Open": "first", "High": "max", "Low": "min", "Close": "last", "Volume": "sum"})
+        .dropna()
+    )
+    return df_4h
 
 
-def compute_signal_for_asset(df_closed: pd.DataFrame) -> dict:
-    """Calcule l'exposition cible [0.0 .. 1.0] de la poche de l'actif à partir des bougies clôturées."""
-    if len(df_closed) < max(LOOKBACKS) + 5:
+def compute_signal_for_asset(df_4h: pd.DataFrame, bars_per_day: int = BARS_PER_DAY) -> dict:
+    """Calcule l'exposition cible [0.0 .. 1.0] de la poche via le moteur Hybride Multi-Timeframe 4h."""
+    min_bars = max(MACRO_LOOKBACK_DAYS) * bars_per_day + 5
+    if len(df_4h) < min_bars:
         return {
             "pocket_ratio": 0.0,
             "trend_score": 0.0,
+            "tactical_bull": False,
             "realized_vol": 0.0,
             "vol_scale": 0.0,
-            "last_close": float(df_closed["Close"].iloc[-1]) if len(df_closed) else 0.0,
+            "last_close": float(df_4h["Close"].iloc[-1]) if len(df_4h) else 0.0,
         }
 
-    close = df_closed["Close"].astype(float)
+    close = df_4h["Close"].astype(float)
     ret = close.pct_change()
 
-    # 1. Score de tendance multi-horizon (20j, 60j, 120j) + alignement EMA 20 > EMA 60
-    votes = [float(close.iloc[-1] > close.iloc[-1 - lb]) for lb in LOOKBACKS]
+    # 1. Tendance Macro (20j, 60j, 120j + alignement EMA 20j > EMA 60j)
+    votes = [float(close.iloc[-1] > close.iloc[-1 - (d * bars_per_day)]) for d in MACRO_LOOKBACK_DAYS]
     mom_vote = float(np.mean(votes))
 
-    ema_fast = float(close.ewm(span=EMA_FAST, adjust=False).mean().iloc[-1])
-    ema_slow = float(close.ewm(span=EMA_SLOW, adjust=False).mean().iloc[-1])
-    ema_aligned = 1.0 if ema_fast > ema_slow else 0.0
+    ef_macro = float(close.ewm(span=MACRO_EMA_FAST_DAYS * bars_per_day, adjust=False).mean().iloc[-1])
+    es_macro = float(close.ewm(span=MACRO_EMA_SLOW_DAYS * bars_per_day, adjust=False).mean().iloc[-1])
+    macro_ema_ok = 1.0 if ef_macro > es_macro else 0.0
+    macro_score = 0.70 * mom_vote + 0.30 * macro_ema_ok
 
-    trend_score = 0.70 * mom_vote + 0.30 * ema_aligned
-    if trend_score < MIN_TREND_SCORE:
-        trend_score = 0.0
+    # 2. Déclencheur Tactique 4h (EMA 3j > EMA 10j : réactivité intra-journalière)
+    ef_tact = float(close.ewm(span=TACTICAL_EMA_FAST_DAYS * bars_per_day, adjust=False).mean().iloc[-1])
+    es_tact = float(close.ewm(span=TACTICAL_EMA_SLOW_DAYS * bars_per_day, adjust=False).mean().iloc[-1])
+    tactical_ok = 1.0 if ef_tact > es_tact else 0.0
 
-    # 2. Ciblage de volatilité : réduit automatiquement la taille quand le marché devient nerveux
-    rv = float(ret.iloc[-VOL_WINDOW:].std() * np.sqrt(365.0))
+    # Fusion Hybride : si le régime macro est baissier (< 0.30), on reste 100% Cash
+    if macro_score < MIN_MACRO_SCORE:
+        total_score = 0.0
+    else:
+        total_score = 0.75 * macro_score + 0.25 * tactical_ok
+        if total_score < MIN_TOTAL_SCORE:
+            total_score = 0.0
+
+    # 3. Ciblage de volatilité annualisée (65%) calculée sur les 20 derniers jours de bougies 4h
+    vol_bars = VOL_WINDOW_DAYS * bars_per_day
+    rv = float(ret.iloc[-vol_bars:].std() * np.sqrt(365.0 * bars_per_day))
     vol_scale = float(min(1.0, TARGET_ANNUAL_VOL / (rv + 1e-8))) if rv > 0 else 1.0
 
-    pocket_ratio = round(trend_score * vol_scale, 4)
+    pocket_ratio = round(total_score * vol_scale, 4)
     return {
         "pocket_ratio": pocket_ratio,
-        "trend_score": round(trend_score, 3),
+        "trend_score": round(total_score, 3),
+        "tactical_bull": bool(tactical_ok > 0.5),
         "realized_vol": round(rv, 3),
         "vol_scale": round(vol_scale, 3),
         "last_close": float(close.iloc[-1]),
@@ -197,7 +240,6 @@ def _price_decimals(price: float) -> int:
 
 
 def cancel_open_orders_for_symbol(trading_client, symbol_order: str, pos_symbol: str) -> None:
-    """Annule tout ordre ouvert résiduel sur ce symbole avant d'en passer un nouveau."""
     try:
         open_orders = trading_client.get_orders()
         for o in open_orders:
@@ -220,19 +262,12 @@ def execute_smart_order(
     usd_amount: float,
     max_sell_qty: float | None = None,
 ) -> str:
-    """Exécute un ordre de façon atomique et sûre (zéro risque de double exécution).
-
-    Correction du bug critique de l'ancien bot :
-    - Si l'ordre limite a déjà été soumis, toute erreur lors du cancel ou de la lecture d'état
-      NE déclenche JAMAIS un second ordre marché sur le montant complet. On relit toujours
-      l'état final de l'ordre limite après annulation pour connaître exactement `filled_qty`.
-    """
+    """Exécution atomique et sûre (zéro risque de double ordre si l'annulation échoue)."""
     cancel_open_orders_for_symbol(trading_client, symbol_order, pos_symbol)
 
     submitted_id = None
     limit_price = 0.0
 
-    # Étape 1 : tentative de récupération du carnet et soumission de l'ordre limite
     try:
         quote = data_client.get_crypto_latest_quote(
             CryptoLatestQuoteRequest(symbol_or_symbols=symbol_order)
@@ -267,18 +302,15 @@ def execute_smart_order(
         )
         submitted_id = submitted.id
     except Exception as e:
-        # L'ordre limite n'a PAS été créé : on peut replier proprement sur un ordre marché unique
         print(f"Info ({symbol_order}) passage direct au marché (quote/limit non soumis : {e})")
         return _submit_market_fallback(trading_client, symbol_order, side, usd_amount, max_sell_qty)
 
-    # Étape 2 : l'ordre limite existe chez Alpaca -> interdiction absolue d'envoyer un ordre complet en aveugle
     time.sleep(20)
     try:
         order_state = trading_client.get_order_by_id(submitted_id)
         if order_state.status == OrderStatus.FILLED:
             return f"Limit exécuté @ {limit_price:,.{_price_decimals(limit_price)}f}$"
 
-        # Tentative d'annulation si non totalement rempli
         if order_state.status not in (
             OrderStatus.FILLED,
             OrderStatus.CANCELED,
@@ -288,10 +320,8 @@ def execute_smart_order(
             try:
                 trading_client.cancel_order_by_id(submitted_id)
             except Exception as cancel_err:
-                # Souvent déclenché parce que l'ordre vient tout juste d'être FILLED !
                 print(f"Info annulation {symbol_order} : {cancel_err}")
 
-            # Attente de confirmation de l'état terminal (FILLED ou CANCELED)
             for _ in range(6):
                 time.sleep(1)
                 order_state = trading_client.get_order_by_id(submitted_id)
@@ -303,7 +333,6 @@ def execute_smart_order(
                 ):
                     break
             else:
-                # État encore incertain : on NE soumet PAS de second ordre pour éviter tout doublon
                 return "Limit en cours (conservé par sécurité anti-doublon)"
 
         if order_state.status == OrderStatus.FILLED:

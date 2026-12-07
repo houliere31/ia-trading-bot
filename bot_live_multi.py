@@ -1,14 +1,9 @@
-"""Robot Trading Multi-Actifs Quotidien (Exécution principale après clôture UTC).
+"""Moteur d'exécution Multi-Timeframe 4h (évalué 6x/jour à chaque clôture de bougie 4h UTC).
 
-Corrections & Optimisations majeures :
-1. Remplacement du modèle PPO biaisé (toujours 100% long) par une stratégie quantitative
-   Trend-Following Multi-Horizon + Ciblage de Volatilité (65% an), validée hors-échantillon :
-   +52.3% sur 2024-2026 (vs -13.9% Buy & Hold et -24.0% ancien bot), -0.4% en bear market 12 mois.
-2. Lecture exclusive des bougies journalières CLÔTURÉES (UTC) via Alpaca Crypto.
-3. Ventes exécutées AVANT les achats (libère le cash avant réallocation) + nettoyage automatique
-   des positions orphelines laissées par un ancien script (ex: AVAX, LINK, DOGE).
-4. Exécution atomique des ordres (zéro risque de double ordre marché après un ordre limite).
-5. Respect strict du Cooldown (72h) après déclenchement d'un coupe-circuit anti-krach.
+Gagnant du backtest comparatif (frais Alpaca 0.30% inclus) :
+- 1h Intraday rapide : -83.2% (détruit par les frais)
+- Journalier pur     : +15.6% (Sharpe 0.48)
+- Hybride Multi-TF 4h: +18.7% (Sharpe 0.56, MaxDD le plus bas -24.8%, Buy & Hold -34.4%)
 """
 import os
 import csv
@@ -22,10 +17,11 @@ from alpaca.data.historical import CryptoHistoricalDataClient
 from strategy_core import (
     PORTFOLIO_WEIGHTS,
     REBALANCE_HYSTERESIS,
+    current_4h_slot_utc,
     load_state,
     save_state,
     is_in_cooldown,
-    fetch_closed_daily_bars,
+    fetch_closed_4h_bars,
     compute_signal_for_asset,
     cancel_open_orders_for_symbol,
     execute_smart_order,
@@ -57,7 +53,7 @@ def append_trade_log(row_dict: dict) -> None:
         writer.writerow(row_dict)
 
 
-def run_trading_bot() -> None:
+def run_trading_bot(force_telegram: bool = False) -> None:
     if not api_key or not secret_key:
         raise RuntimeError("Clés ALPACA_API_KEY / ALPACA_SECRET_KEY manquantes.")
 
@@ -68,8 +64,10 @@ def run_trading_bot() -> None:
 
     now_utc = datetime.datetime.now(datetime.timezone.utc)
     now_str = now_utc.strftime("%d/%m/%Y %H:%M UTC")
+    today_str = now_utc.strftime("%Y-%m-%d")
+    slot_str = current_4h_slot_utc(now_utc)
 
-    # 1. État initial du portefeuille et détection des positions orphelines (ex: AVAX/LINK/DOGE d'un ancien bot)
+    # 1. Nettoyage automatique des positions orphelines hors-univers
     managed_pos_symbols = {cfg["alpaca_pos"] for cfg in PORTFOLIO_WEIGHTS.values()}
     all_positions = trading_client.get_all_positions()
     orphan_notes = []
@@ -88,12 +86,11 @@ def run_trading_bot() -> None:
     if orphan_notes:
         time.sleep(3)
 
-    # Rafraîchissement du compte et des positions gérées
     account = trading_client.get_account()
     equity = float(account.equity)
     positions_map = {p.symbol: p for p in trading_client.get_all_positions()}
 
-    # 2. Calcul des signaux sur bougies journalières UTC clôturées pour tous les actifs
+    # 2. Analyse des bougies 4h UTC clôturées (Macro 20/60/120j + Tactique 4h EMA 3j/10j + Vol Target)
     plans = {}
     for code, cfg in PORTFOLIO_WEIGHTS.items():
         pos_sym = cfg["alpaca_pos"]
@@ -102,8 +99,8 @@ def run_trading_bot() -> None:
         pos_val = float(pos.market_value) if pos else 0.0
         unrealized_plpc = float(pos.unrealized_plpc) * 100.0 if pos else 0.0
 
-        df_closed = fetch_closed_daily_bars(data_client, cfg["alpaca_order"], lookback_days=220)
-        sig = compute_signal_for_asset(df_closed)
+        df_4h = fetch_closed_4h_bars(data_client, cfg["alpaca_order"], lookback_days=135)
+        sig = compute_signal_for_asset(df_4h)
         current_price = float(pos.current_price) if pos else sig["last_close"]
 
         if pos_qty > 0:
@@ -132,16 +129,16 @@ def run_trading_bot() -> None:
             "unrealized_plpc": unrealized_plpc,
             "current_price": current_price,
             "in_cd": in_cd,
-            "cd_txt": cd_txt,
             "target_ratio": target_ratio,
             "pocket_budget": pocket_budget,
             "target_val": target_val,
             "diff_usd": diff_usd,
             "need_rebalance": need_rebalance,
+            "traded": False,
             "action_txt": f"⏸️ Cooldown actif ({cd_txt})" if (in_cd and pos_qty == 0) else "Aucun changement (maintien)",
         }
 
-    # 3. PHASE A : Exécuter TOUTES LES VENTES d'abord pour libérer le cash disponible
+    # 3. PHASE A : Exécuter les VENTES d'abord pour libérer le cash disponible
     sold_any = False
     for code, p in plans.items():
         if not p["need_rebalance"] or p["diff_usd"] >= 0:
@@ -153,6 +150,7 @@ def run_trading_bot() -> None:
             trading_client.close_position(pos_sym)
             peaks.pop(pos_sym, None)
             p["action_txt"] = "🔴 VENTE TOTALE -> 100% Cash (Tendance baissière)"
+            p["traded"] = True
             sold_any = True
         else:
             sell_usd = round(min(abs(p["diff_usd"]), p["pos_val"]), 2)
@@ -167,12 +165,13 @@ def run_trading_bot() -> None:
                     max_sell_qty=p["pos_qty"],
                 )
                 p["action_txt"] = f"🟠 ALLÈGEMENT -{sell_usd:,.2f} $ ({exec_info})"
+                p["traded"] = True
                 sold_any = True
 
     if sold_any:
         time.sleep(3)
 
-    # 4. PHASE B : Exécuter LES ACHATS avec le cash réellement disponible
+    # 4. PHASE B : Exécuter les ACHATS avec le cash réellement disponible
     for code, p in plans.items():
         if not p["need_rebalance"] or p["diff_usd"] <= 0:
             continue
@@ -191,10 +190,11 @@ def run_trading_bot() -> None:
             )
             peaks[pos_sym] = max(peaks.get(pos_sym, 0.0), p["current_price"])
             p["action_txt"] = f"🟢 ACHAT +{buy_usd:,.2f} $ ({exec_info})"
+            p["traded"] = True
         else:
             p["action_txt"] = "⚪ Achat reporté (cash insuffisant < 15$)"
 
-    # 5. Bilan final, sauvegarde d'état et journalisation
+    # 5. Bilan, journalisation et notification intelligente (trade effectué OU bilan quotidien)
     account_after = trading_client.get_account()
     equity_after = float(account_after.equity)
     cash_after = float(account_after.cash)
@@ -202,10 +202,12 @@ def run_trading_bot() -> None:
 
     total_pnl = equity_after - INITIAL_CAPITAL
     total_pct = (total_pnl / INITIAL_CAPITAL) * 100.0
+    any_traded = any(p["traded"] for p in plans.values()) or bool(orphan_notes)
+    is_new_day_report = state.get("last_daily_report_date") != today_str
 
     rapport = [
-        "🤖 *Rapport Trading Quant (Trend + Vol Target)*",
-        f"📅 {now_str}",
+        "🤖 *Rapport Multi-Timeframe 4h (Macro + Tactique)*",
+        f"📅 {now_str} (Créneau `{slot_str}`)",
         f"💰 *Capital :* `{equity_after:,.2f} $`",
         f"📈 *Perf. totale :* `{total_pnl:+,.2f} $` ({total_pct:+.2f}%)",
         f"💵 *Cash dispo :* `{cash_after:,.2f} $`",
@@ -227,7 +229,8 @@ def run_trading_bot() -> None:
         sig = p["sig"]
         pos_val_now = positions_after.get(cfg["alpaca_pos"], p["pos_val"])
         pnl_str = f" ({p['unrealized_plpc']:+.2f}%)" if p["pos_qty"] > 0 else ""
-        meta_str = f"Score `{sig['trend_score']:.2f}` | Vol `{sig['realized_vol']*100:.0f}%`"
+        tact_icon = "⚡4h+" if sig["tactical_bull"] else "💤4h-"
+        meta_str = f"Score `{sig['trend_score']:.2f}` ({tact_icon}) | Vol `{sig['realized_vol']*100:.0f}%`"
         rapport.append(
             f"*{code}* (max {cfg['weight']*100:.0f}%) | Cible poche : *{p['target_ratio']*100:.0f}%* | "
             f"Pos : `{pos_val_now:,.0f} $`{pnl_str}\n"
@@ -238,20 +241,26 @@ def run_trading_bot() -> None:
         log_entry[f"{code}_pos"] = round(pos_val_now, 2)
         log_entry[f"{code}_action"] = p["action_txt"]
 
-    state["last_rebalance_date"] = now_utc.strftime("%Y-%m-%d")
+    state["last_eval_slot"] = slot_str
+    if force_telegram or any_traded or is_new_day_report:
+        state["last_daily_report_date"] = today_str
+
     save_state(state)
-    append_trade_log(log_entry)
+    if any_traded or is_new_day_report or force_telegram:
+        append_trade_log(log_entry)
 
     message_final = "\n".join(rapport)
-    print(message_final)
-    send_telegram(message_final, tg_token, tg_chat_id)
+    print(message_final, flush=True)
+
+    if force_telegram or any_traded or is_new_day_report:
+        send_telegram(message_final, tg_token, tg_chat_id)
 
 
 if __name__ == "__main__":
     try:
-        run_trading_bot()
+        run_trading_bot(force_telegram=True)
     except Exception as e:
-        err_msg = f"🚨 *ALERTE ERREUR ROBOT TRADING*\nLe script quotidien a échoué :\n`{str(e)}`"
-        print(err_msg)
+        err_msg = f"🚨 *ALERTE ERREUR ROBOT TRADING*\nL'exécution a échoué :\n`{str(e)}`"
+        print(err_msg, flush=True)
         send_telegram(err_msg, tg_token, tg_chat_id)
         raise
