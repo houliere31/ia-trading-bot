@@ -5,8 +5,21 @@ import torch.nn as nn
 from stable_baselines3 import PPO
 from stable_baselines3.common.vec_env import SubprocVecEnv, DummyVecEnv, VecNormalize
 from stable_baselines3.common.torch_layers import BaseFeaturesExtractor
-from stable_baselines3.common.callbacks import EvalCallback
+from stable_baselines3.common.callbacks import BaseCallback, EvalCallback
 from env_trading import UltraTradingEnv
+
+
+class SaveVecNormalizeCallback(BaseCallback):
+    """Sauvegarde les statistiques VecNormalize au moment exact où un nouveau best_model est trouvé."""
+    def __init__(self, save_path: str, verbose: int = 0):
+        super().__init__(verbose)
+        self.save_path = save_path
+
+    def _on_step(self) -> bool:
+        vec_env = self.model.get_vec_normalize_env()
+        if vec_env is not None:
+            vec_env.save(self.save_path)
+        return True
 
 class TemporalCNN(BaseFeaturesExtractor):
     def __init__(self, observation_space, features_dim=128):
@@ -54,13 +67,15 @@ if __name__ == "__main__":
         save_dir = f"./modele_multi_{code}"
         os.makedirs(save_dir, exist_ok=True)
 
+        save_vec_cb = SaveVecNormalizeCallback(f"vec_normalize_{code}.pkl")
         eval_callback = EvalCallback(
             val_env,
             best_model_save_path=save_dir,
             log_path=save_dir,
             eval_freq=max(5000 // num_envs, 1),
             deterministic=True,
-            render=False
+            render=False,
+            callback_on_new_best=save_vec_cb,
         )
 
         policy_kwargs = dict(
@@ -86,7 +101,8 @@ if __name__ == "__main__":
         )
 
         model.learn(total_timesteps=400_000, callback=eval_callback)
-        train_env.save(f"vec_normalize_{code}.pkl")
+        if not os.path.exists(f"vec_normalize_{code}.pkl"):
+            train_env.save(f"vec_normalize_{code}.pkl")
         train_env.close()
         val_env.close()
         print(f"-> Modèle {code} terminé et sauvegardé dans {save_dir}/best_model.zip !")

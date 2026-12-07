@@ -1,9 +1,30 @@
+"""Surveillance Coupe-Circuit Anti-Krach Éclair (Exécution toutes les 2h via GitHub Actions).
+
+Corrections majeures :
+1. Fin du whipsaw destructeur à -7% : en crypto, une respiration intraday de 7-10% est normale.
+   La sortie normale est gérée proprement chaque jour par le signal de tendance + volatilité.
+   Ce garde-fou n'intervient qu'en cas de vrai krach éclair (-18% sous l'entrée ou -22% sous le sommet).
+2. Les deux seuils sont désormais cohérents et utiles :
+   - Stop-Loss initial à -18% protège dès l'entrée en position.
+   - Trailing Crash Stop à -22% protège les gains acquis après une forte hausse.
+3. Activation automatique d'un Cooldown de 72h après déclenchement pour interdire au robot
+   quotidien de racheter immédiatement dans la chute.
+4. Annulation préalable des ordres ouverts avant `close_position` (évite l'erreur Alpaca de titres bloqués).
+"""
 import os
-import json
-import urllib.request
-import urllib.parse
 from dotenv import load_dotenv
 from alpaca.trading.client import TradingClient
+
+from strategy_core import (
+    FLASH_CRASH_DRAWDOWN,
+    FLASH_CRASH_HARD_SL,
+    COOLDOWN_HOURS,
+    load_state,
+    save_state,
+    activate_cooldown,
+    cancel_open_orders_for_symbol,
+    send_telegram,
+)
 
 load_dotenv()
 api_key = os.getenv("ALPACA_API_KEY")
@@ -11,45 +32,20 @@ secret_key = os.getenv("ALPACA_SECRET_KEY")
 tg_token = os.getenv("TELEGRAM_TOKEN")
 tg_chat_id = os.getenv("TELEGRAM_CHAT_ID")
 
-MAX_INITIAL_LOSS = -0.08   # Stop-Loss fixe à -8 % depuis l'entrée
-TRAILING_DRAWDOWN = -0.07  # Trailing Stop à -7 % depuis le sommet atteint
-HIGHS_FILE = "trailing_highs.json"
 
-def send_telegram(message):
-    if not tg_token or not tg_chat_id:
-        return
-    url = f"https://api.telegram.org/bot{tg_token}/sendMessage"
-    data = urllib.parse.urlencode({
-        "chat_id": tg_chat_id,
-        "text": message,
-        "parse_mode": "Markdown"
-    }).encode("utf-8")
-    try:
-        urllib.request.urlopen(urllib.request.Request(url, data=data), timeout=10)
-    except Exception as e:
-        print(f"Erreur Telegram : {e}")
+def check_trailing_and_stop_loss() -> None:
+    if not api_key or not secret_key:
+        raise RuntimeError("Clés ALPACA_API_KEY / ALPACA_SECRET_KEY manquantes.")
 
-def load_highs():
-    if os.path.exists(HIGHS_FILE):
-        try:
-            with open(HIGHS_FILE, "r", encoding="utf-8") as f:
-                return json.load(f)
-        except Exception:
-            pass
-    return {}
-
-def save_highs(highs):
-    with open(HIGHS_FILE, "w", encoding="utf-8") as f:
-        json.dump(highs, f, indent=2)
-
-def check_trailing_and_stop_loss():
     trading_client = TradingClient(api_key, secret_key, paper=True)
     positions = trading_client.get_all_positions()
-    highs = load_highs()
+    state = load_state()
+    peaks = state.setdefault("peaks", {})
 
     if not positions:
-        if highs:
-            save_highs({})
+        if peaks:
+            state["peaks"] = {}
+            save_state(state)
         print("Aucune position ouverte à surveiller.")
         return
 
@@ -64,37 +60,48 @@ def check_trailing_and_stop_loss():
         plpc = float(pos.unrealized_plpc)
         pl_usd = float(pos.unrealized_pl)
 
-        # Mise à jour du sommet historique de la position
-        peak_price = max(highs.get(symbol, entry_price), current_price, entry_price)
-        highs[symbol] = peak_price
+        peak_price = max(peaks.get(symbol, entry_price), current_price, entry_price)
+        peaks[symbol] = peak_price
 
         drawdown_from_peak = (current_price - peak_price) / peak_price
-        print(f"{symbol} | Prix: {current_price:.2f}$ | Pic: {peak_price:.2f}$ | Recul pic: {drawdown_from_peak*100:+.2f}% | PnL: {plpc*100:+.2f}%")
+        print(
+            f"{symbol} | Prix: {current_price:.4f}$ | Entrée: {entry_price:.4f}$ | "
+            f"Pic: {peak_price:.4f}$ | Recul pic: {drawdown_from_peak*100:+.2f}% | PnL: {plpc*100:+.2f}%"
+        )
 
-        if drawdown_from_peak <= TRAILING_DRAWDOWN:
+        if plpc <= FLASH_CRASH_HARD_SL:
+            cancel_open_orders_for_symbol(trading_client, symbol, symbol)
             trading_client.close_position(symbol)
-            highs.pop(symbol, None)
-            alertes.append(f"📉 *{symbol}* fermé par *Trailing Stop* (`{drawdown_from_peak*100:.2f}%` sous son pic de `{peak_price:,.2f}$` | PnL: `{pl_usd:+,.2f}$`)")
-        elif plpc <= MAX_INITIAL_LOSS:
+            activate_cooldown(state, symbol, hours=COOLDOWN_HOURS)
+            alertes.append(
+                f"🛑 *{symbol}* fermé par *Stop-Loss Krach* (`{plpc*100:.2f}%` | PnL: `{pl_usd:+,.2f}$`)\n"
+                f"   ↳ Cooldown activé pour `{COOLDOWN_HOURS}h`."
+            )
+        elif drawdown_from_peak <= FLASH_CRASH_DRAWDOWN:
+            cancel_open_orders_for_symbol(trading_client, symbol, symbol)
             trading_client.close_position(symbol)
-            highs.pop(symbol, None)
-            alertes.append(f"🛑 *{symbol}* fermé par *Stop-Loss* (`{plpc*100:.2f}%` | PnL: `{pl_usd:+,.2f}$`)")
+            activate_cooldown(state, symbol, hours=COOLDOWN_HOURS)
+            alertes.append(
+                f"📉 *{symbol}* fermé par *Trailing Anti-Krach* (`{drawdown_from_peak*100:.2f}%` sous pic `{peak_price:,.2f}$` | PnL: `{pl_usd:+,.2f}$`)\n"
+                f"   ↳ Cooldown activé pour `{COOLDOWN_HOURS}h`."
+            )
 
-    # Nettoyer les symboles qui ne sont plus en portefeuille
-    for sym in list(highs.keys()):
+    # Nettoyer les pics des symboles qui ne sont plus en portefeuille (en conservant les cooldowns actifs !)
+    for sym in list(peaks.keys()):
         if sym not in open_symbols:
-            highs.pop(sym, None)
+            peaks.pop(sym, None)
 
-    save_highs(highs)
+    save_state(state)
 
     if alertes:
-        msg = "⚠️ *ALERTE PROTECTION TRAILING / STOP-LOSS*\n" + "\n".join(alertes)
+        msg = "⚠️ *COUPE-CIRCUIT ANTI-KRACH DÉCLENCHÉ*\n" + "\n".join(alertes)
         print(msg)
-        send_telegram(msg)
+        send_telegram(msg, tg_token, tg_chat_id)
+
 
 if __name__ == "__main__":
     try:
         check_trailing_and_stop_loss()
     except Exception as e:
-        send_telegram(f"🚨 *Erreur surveillance Trailing Stop :*\n`{str(e)}`")
+        send_telegram(f"🚨 *Erreur surveillance Anti-Krach :*\n`{str(e)}`", tg_token, tg_chat_id)
         raise

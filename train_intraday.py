@@ -12,9 +12,22 @@ from alpaca.data.timeframe import TimeFrame
 from stable_baselines3 import PPO
 from stable_baselines3.common.vec_env import DummyVecEnv, VecNormalize
 from stable_baselines3.common.torch_layers import BaseFeaturesExtractor
-from stable_baselines3.common.callbacks import EvalCallback
+from stable_baselines3.common.callbacks import BaseCallback, EvalCallback
 
 from env_intraday import IntradayTradingEnv, FEATURE_COLS_INTRADAY
+
+
+class SaveVecNormalizeCallback(BaseCallback):
+    """Synchronise vec_norm_intraday_*.pkl avec le checkpoint exact de best_model.zip."""
+    def __init__(self, save_path: str, verbose: int = 0):
+        super().__init__(verbose)
+        self.save_path = save_path
+
+    def _on_step(self) -> bool:
+        vec_env = self.model.get_vec_normalize_env()
+        if vec_env is not None:
+            vec_env.save(self.save_path)
+        return True
 
 load_dotenv()
 api_key = os.getenv("ALPACA_API_KEY")
@@ -107,15 +120,18 @@ def train_all_intraday():
 
         eval_env = DummyVecEnv([lambda: IntradayTradingEnv(eval_df, window_size=60)])
         eval_env = VecNormalize(eval_env, norm_obs=True, norm_reward=False, clip_obs=10.0, training=False)
+        eval_env.obs_rms = train_env.obs_rms
 
         os.makedirs(f"./modele_intraday_{code}", exist_ok=True)
+        save_vec_cb = SaveVecNormalizeCallback(f"vec_norm_intraday_{code}.pkl")
         eval_callback = EvalCallback(
             eval_env,
             best_model_save_path=f"./modele_intraday_{code}",
             log_path=f"./modele_intraday_{code}",
             eval_freq=25000,
             deterministic=True,
-            render=False
+            render=False,
+            callback_on_new_best=save_vec_cb,
         )
 
         policy_kwargs = dict(
@@ -143,7 +159,8 @@ def train_all_intraday():
         )
 
         model.learn(total_timesteps=300000, callback=eval_callback)
-        train_env.save(f"vec_norm_intraday_{code}.pkl")
+        if not os.path.exists(f"vec_norm_intraday_{code}.pkl"):
+            train_env.save(f"vec_norm_intraday_{code}.pkl")
         print(f"🎉 Modèle {code} terminé et sauvegardé dans ./modele_intraday_{code}/best_model.zip !")
 
 if __name__ == "__main__":

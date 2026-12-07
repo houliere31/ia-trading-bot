@@ -1,15 +1,29 @@
-name: Robot Trading Multi-Actifs 22h05
+name: Robot Trading Quant Multi-Actifs
 
 on:
   schedule:
-    # Exécution principale chaque jour à 21h05 UTC (22h05 heure d'hiver à Paris)
-    - cron: '5 21 * * *'
-    # Surveillance Trailing Stop-Loss toutes les 2 heures
-    - cron: '0 */2 * * *'
+    # Rééquilibrage quotidien à 00h10 UTC (juste après la clôture de la bougie journalière crypto 00h00 UTC)
+    - cron: '10 0 * * *'
+    # Surveillance Coupe-Circuit Anti-Krach toutes les 2 heures (hors 00h UTC pour éviter tout chevauchement)
+    - cron: '0 2,4,6,8,10,12,14,16,18,20,22 * * *'
   workflow_dispatch:
+    inputs:
+      mode:
+        description: 'Action à exécuter manuellement'
+        required: false
+        default: 'rebalance'
+        type: choice
+        options:
+          - rebalance
+          - guard
 
 permissions:
   contents: write
+
+# Garantit qu'aucune exécution ne chevauche une autre sur le même compte Alpaca
+concurrency:
+  group: trading-bot-alpaca
+  cancel-in-progress: false
 
 jobs:
   run-bot:
@@ -24,29 +38,33 @@ jobs:
           python-version: '3.11'
           cache: 'pip'
 
-      - name: Installer les librairies
+      - name: Installer les librairies legeres
         run: |
           pip install --upgrade pip
           pip install -r requirements.txt
 
-      - name: Lancer le robot ou la surveillance
+      - name: Lancer le robot ou la surveillance anti-krach
         env:
           ALPACA_API_KEY: ${{ secrets.ALPACA_API_KEY }}
           ALPACA_SECRET_KEY: ${{ secrets.ALPACA_SECRET_KEY }}
           TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           GITHUB_EVENT_SCHEDULE: ${{ github.event.schedule }}
+          DISPATCH_MODE: ${{ inputs.mode }}
         run: |
-          if [ "$GITHUB_EVENT_SCHEDULE" = "0 */2 * * *" ]; then
+          if [ "$GITHUB_EVENT_SCHEDULE" = "0 2,4,6,8,10,12,14,16,18,20,22 * * *" ] || [ "$DISPATCH_MODE" = "guard" ]; then
             python stop_loss_guard.py
           else
             python bot_live_multi.py
           fi
 
-      - name: Sauvegarder le journal et les sommets Trailing Stop
+      - name: Sauvegarder le journal et l'etat des positions
         run: |
           git config --local user.email "github-actions[bot]@users.noreply.github.com"
           git config --local user.name "github-actions[bot]"
           git add trades_log.csv trailing_highs.json 2>/dev/null || true
-          git diff --staged --quiet || git commit -m "Auto-update journal et trailing highs"
-          git push
+          if ! git diff --staged --quiet; then
+            git commit -m "Auto-update journal et etat trading"
+            git pull --rebase origin main
+            git push
+          fi

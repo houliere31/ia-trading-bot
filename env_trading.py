@@ -105,13 +105,12 @@ class UltraTradingEnv(gym.Env):
         if net_worth > self.max_net_worth:
             self.max_net_worth = net_worth
 
-        # Récompense : surperformance par rapport au marché (Alpha)
-        step_ret = (net_worth - prev_net_worth) / (prev_net_worth + 1e-8)
-        market_ret = (next_price - price) / (price + 1e-8)
-        reward = (step_ret - (market_ret * 0.5)) * 10.0
-
-        if self.crypto_held == 0:
-            reward -= 0.002
+        # Récompense corrigée : log-rendement net ajusté du drawdown (sans pénalité de cash !)
+        # Permet à l'agent de rester 100% Cash en marché baissier sans être puni.
+        step_ret = np.log((net_worth + 1e-8) / (prev_net_worth + 1e-8))
+        drawdown = (self.max_net_worth - net_worth) / (self.max_net_worth + 1e-8)
+        dd_penalty = 0.05 * max(0.0, drawdown - 0.10)
+        reward = (step_ret * 100.0) - dd_penalty
 
         # On transmet les vrais chiffres dans 'info' AVANT le reset automatique de DummyVecEnv
         info = {
