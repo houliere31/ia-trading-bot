@@ -7,6 +7,8 @@ Rythme automatique :
 - Tous les 10 jours ouvrés (~2 semaines) à l'ouverture de Wall Street :
   rééquilibre la Poche 2 Actions & ETFs US (Top 5 parmi 35 actifs + SHY refuge, 50% du capital, 0$ comm).
 - Chaque soir à 21h15 UTC (22h15 Paris) : envoie 1 bilan global propre sur Telegram.
+- Tolérance aux micro-coupures / maintenances Alpaca : ignore les timeouts passagers (< 5 min) et limite
+  les alertes d'erreur à 1 par heure maximum pour éviter tout spam Telegram.
 """
 import os
 import time
@@ -27,6 +29,20 @@ load_dotenv()
 tg_token = os.getenv("TELEGRAM_TOKEN")
 tg_chat_id = os.getenv("TELEGRAM_CHAT_ID")
 
+TRANSIENT_KEYWORDS = (
+    "timed out",
+    "timeout",
+    "connection reset",
+    "connection aborted",
+    "max retries exceeded",
+    "temporary failure",
+    "502",
+    "503",
+    "504",
+    "bad gateway",
+    "service unavailable",
+)
+
 
 def _days_since(date_str: str, today_date: datetime.date) -> int:
     if not date_str:
@@ -37,6 +53,11 @@ def _days_since(date_str: str, today_date: datetime.date) -> int:
         return 9999
 
 
+def _is_transient_error(err_text: str) -> bool:
+    low = err_text.lower()
+    return any(k in low for k in TRANSIENT_KEYWORDS)
+
+
 def run_bot_forever() -> None:
     print("🚀 Démarrage Daemon 24/7 — 2 Poches (50% Crypto 4h + 50% Actions/ETFs)...", flush=True)
     start_telegram_listener(tg_token, tg_chat_id)
@@ -45,12 +66,15 @@ def run_bot_forever() -> None:
         "• ⚡ *Poche 1 Crypto (50%)* : BTC/ETH/SOL analysés *toutes les 4 heures* (24/7)\n"
         "• 🏛️ *Poche 2 Actions/ETFs (50%)* : Top 5 US parmi 35 actifs (0$ comm, tous les 10j ouvrés)\n"
         "• 🛡️ *Surveillance anti-krach* : *toutes les 60 secondes*\n"
-        "• 💬 *Commandes Telegram* : tape `/bilan` ou `/statut` à tout moment !",
+        "• 💬 *Commandes Telegram* : tape `/bilan`, `/graph`, `/crypto` ou `/aide` !",
         tg_token,
         tg_chat_id,
     )
     evaluated_slot_ram = ""
     equity_rebalanced_today = ""
+    consecutive_errors = 0
+    last_error_alert_ts = 0.0
+    outage_alert_sent = False
 
     while True:
         try:
@@ -85,10 +109,30 @@ def run_bot_forever() -> None:
             # 4. SURVEILLANCE ANTI-KRACH TEMPS RÉEL (toutes les 60 secondes sur les 2 poches)
             check_trailing_and_stop_loss()
 
+            # Si on sort d'une panne qui avait envoyé une alerte, prévenir que tout est rétabli
+            if outage_alert_sent:
+                send_telegram("✅ *Connexion Alpaca rétablie* — reprise normale de la surveillance 24/7.", tg_token, tg_chat_id)
+                outage_alert_sent = False
+            consecutive_errors = 0
+
         except Exception as e:
-            err = f"⚠️ *Erreur boucle 24/7 (2 Poches) :* `{e}`"
-            print(err, flush=True)
-            send_telegram(err, tg_token, tg_chat_id)
+            consecutive_errors += 1
+            err_str = str(e)
+            is_transient = _is_transient_error(err_str)
+            print(f"⚠️ Erreur boucle 24/7 (#{consecutive_errors}, transient={is_transient}) : {err_str}", flush=True)
+
+            now_ts = time.time()
+            # Tolère jusqu'à 5 min de maintenance Alpaca silencieusement, puis max 1 alerte / heure
+            should_alert = (
+                (not is_transient and (now_ts - last_error_alert_ts) >= 1800)
+                or (is_transient and consecutive_errors >= 5 and (now_ts - last_error_alert_ts) >= 3600)
+            )
+            if should_alert:
+                short_err = err_str[:220]
+                prefix = "🌐 *Maintenance / Coupure Alpaca prolongée*" if is_transient else "⚠️ *Erreur boucle 24/7*"
+                send_telegram(f"{prefix} ({consecutive_errors} échecs) :\n`{short_err}`", tg_token, tg_chat_id)
+                last_error_alert_ts = now_ts
+                outage_alert_sent = True
 
         time.sleep(60)
 

@@ -558,12 +558,14 @@ def _poll_loop(tg_token: str, tg_chat_id: str) -> None:
 
     print("👂 Écouteur Telegram actif (13 commandes : /bilan /graph /crypto /top /analyse /secteurs /risque /perf /macro /ordres /statut /logs /aide)...", flush=True)
 
+    backoff = 5
     while True:
         try:
-            params = {"timeout": 25, "allowed_updates": json.dumps(["message"])}
+            params = {"timeout": 15, "allowed_updates": json.dumps(["message"])}
             if offset is not None:
                 params["offset"] = offset
-            res = _tg_api(tg_token, "getUpdates", params, timeout=35)
+            res = _tg_api(tg_token, "getUpdates", params, timeout=22)
+            backoff = 5
 
             for upd in res.get("result", []):
                 offset = upd["update_id"] + 1
@@ -615,8 +617,11 @@ def _poll_loop(tg_token: str, tg_chat_id: str) -> None:
                     send_telegram(f"⚠️ Erreur sur `{cmd}` : `{cmd_err}`", tg_token, tg_chat_id)
 
         except Exception as e:
-            print(f"Avertissement écouteur Telegram : {e}", flush=True)
-            time.sleep(5)
+            err_s = str(e)
+            if "104" not in err_s and "timed out" not in err_s.lower():
+                print(f"Avertissement écouteur Telegram : {err_s}", flush=True)
+            time.sleep(backoff)
+            backoff = min(backoff * 2, 30)
 
 
 def start_telegram_listener(tg_token: str | None, tg_chat_id: str | None) -> threading.Thread | None:
